@@ -60,6 +60,9 @@ type Manager struct {
 	// with them.
 	rebuildMu sync.Mutex
 
+	mqttSources  map[string]*MQTTSource
+	mqttLastEmit map[string]time.Time // guarded by mu; paces MQTT at ≤1 Hz per station
+
 	// recentPayloads is an in-memory newest-first log for console (no disk).
 	recentMu       sync.Mutex
 	recentPayloads []PayloadLogEntry
@@ -121,6 +124,8 @@ func NewManager(cfg ManagerConfig) *Manager {
 		lastCatchupPost: make(map[string]time.Time),
 		uplink:          newWeatherUplink(),
 		lanFailLogAt:    make(map[string]time.Time),
+		mqttSources:     make(map[string]*MQTTSource),
+		mqttLastEmit:    make(map[string]time.Time),
 		catchupStop:     make(chan struct{}),
 		catchupDone:     make(chan struct{}),
 	}
@@ -204,6 +209,7 @@ func (m *Manager) SyncFromConfig() {
 	// need. The two sections use independent locks, so the order is free.
 	m.syncInterceptorHub(wanted)
 	m.syncTempestHub(wanted)
+	m.syncMQTTSources(wanted)
 
 	m.postMu.Lock()
 	keep := make(map[string]struct{}, len(wanted))
@@ -503,7 +509,8 @@ func tempestRoutingError(msg string) bool {
 		strings.Contains(msg, "already used by")
 }
 
-// Stop halts all poll workers, the interceptor listener, and catch-up flush.
+// Stop halts all poll workers, the interceptor listener, MQTT subscriptions,
+// and catch-up flush.
 func (m *Manager) Stop() {
 	m.stopOnce.Do(func() {
 		m.runCancel()
@@ -520,6 +527,11 @@ func (m *Manager) Stop() {
 	m.hub = nil
 	tempestHub := m.tempestHub
 	m.tempestHub = nil
+	mqtt := make([]*MQTTSource, 0, len(m.mqttSources))
+	for id, src := range m.mqttSources {
+		mqtt = append(mqtt, src)
+		delete(m.mqttSources, id)
+	}
 	m.mu.Unlock()
 	for _, w := range toStop {
 		w.stop()
@@ -529,6 +541,9 @@ func (m *Manager) Stop() {
 	}
 	if tempestHub != nil {
 		tempestHub.stop()
+	}
+	for _, src := range mqtt {
+		src.Stop()
 	}
 	<-m.catchupDone
 }

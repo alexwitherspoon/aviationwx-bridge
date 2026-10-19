@@ -14,6 +14,7 @@ const (
 	ProviderEcowittGateway       = config.StationTypeEcowittGateway
 	ProviderTempestUDP           = config.StationTypeTempestUDP
 	ProviderWeatherLinkIP        = config.StationTypeWeatherLinkIP
+	ProviderMQTT                 = config.StationTypeMQTT
 )
 
 // GlobalMinPollInterval is the hard ceiling: never sample faster than 1 Hz.

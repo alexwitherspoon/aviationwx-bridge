@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -15,6 +16,7 @@ const (
 	StationTypeEcowittGateway       = "ecowitt_gateway"
 	StationTypeTempestUDP           = "tempest_udp"
 	StationTypeWeatherLinkIP        = "davis_weatherlink_ip"
+	StationTypeMQTT                 = "mqtt"
 )
 
 // DefaultDavisPollIntervalSeconds is the Davis Local API current_conditions floor.
@@ -60,6 +62,12 @@ type Station struct {
 
 	// Tempest UDP (listen) fields.
 	SerialNumber string `json:"serial_number,omitempty"`
+
+	// MQTT subscriber fields.
+	BrokerURL string `json:"broker_url,omitempty"` // tcp://host[:port]; default port 1883
+	Topic     string `json:"topic,omitempty"`
+	Username  string `json:"username,omitempty"`
+	Password  string `json:"password,omitempty"`
 }
 
 // UnmarshalJSON defaults enabled to true when the field is omitted (CONFIG_SCHEMA).
@@ -76,6 +84,10 @@ func (st *Station) UnmarshalJSON(data []byte) error {
 		ListenPath          string `json:"listen_path,omitempty"`
 		Dialect             string `json:"dialect,omitempty"`
 		SerialNumber        string `json:"serial_number,omitempty"`
+		BrokerURL           string `json:"broker_url,omitempty"`
+		Topic               string `json:"topic,omitempty"`
+		Username            string `json:"username,omitempty"`
+		Password            string `json:"password,omitempty"`
 	}{}
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
@@ -90,6 +102,10 @@ func (st *Station) UnmarshalJSON(data []byte) error {
 	st.ListenPath = aux.ListenPath
 	st.Dialect = aux.Dialect
 	st.SerialNumber = aux.SerialNumber
+	st.BrokerURL = aux.BrokerURL
+	st.Topic = aux.Topic
+	st.Username = aux.Username
+	st.Password = aux.Password
 	if aux.Enabled == nil {
 		st.Enabled = true
 	} else {
@@ -135,6 +151,11 @@ func NormalizeStationDefaults(st *Station) {
 		if st.ListenAddr == "" {
 			st.ListenAddr = DefaultTempestUDPListenAddr
 		}
+	case StationTypeMQTT:
+		st.BrokerURL = strings.TrimSpace(st.BrokerURL)
+		st.Topic = strings.TrimSpace(st.Topic)
+		st.Username = strings.TrimSpace(st.Username)
+		// Password is left untrimmed: it is an opaque secret.
 	}
 }
 
@@ -157,6 +178,8 @@ func ValidateStation(st Station) error {
 		return validateHTTPInterceptorStation(st)
 	case StationTypeTempestUDP:
 		return validateTempestUDPStation(st)
+	case StationTypeMQTT:
+		return validateMQTTStation(st)
 	case "":
 		return fmt.Errorf("station type is required")
 	default:
@@ -209,6 +232,21 @@ func validateWeatherLinkIPStation(st Station) error {
 	}
 	if st.PollIntervalSeconds > 0 && st.PollIntervalSeconds < DefaultWeatherLinkIPPollIntervalSeconds {
 		return fmt.Errorf("weatherlink_ip poll_interval_seconds must be >= %d", DefaultWeatherLinkIPPollIntervalSeconds)
+	}
+	return nil
+}
+
+func validateMQTTStation(st Station) error {
+	broker := strings.TrimSpace(st.BrokerURL)
+	if broker == "" {
+		return fmt.Errorf("broker_url is required")
+	}
+	u, err := url.Parse(broker)
+	if err != nil || u.Scheme != "tcp" || u.Host == "" {
+		return fmt.Errorf("broker_url must be a tcp:// URL with a host (got %q)", st.BrokerURL)
+	}
+	if strings.TrimSpace(st.Topic) == "" {
+		return fmt.Errorf("topic is required")
 	}
 	return nil
 }

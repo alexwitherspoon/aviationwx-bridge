@@ -1008,6 +1008,9 @@ func (b *Bridge) testStationPoll(st config.Station) (map[string]interface{}, err
 	if st.Type == config.StationTypeTempestUDP {
 		return b.testStationTempest(st)
 	}
+	if st.Type == config.StationTypeMQTT {
+		return b.testStationMQTT(st)
+	}
 	if strings.TrimSpace(st.Host) == "" {
 		return nil, fmt.Errorf("station host is required")
 	}
@@ -1035,6 +1038,23 @@ func (b *Bridge) testStationTempest(st config.Station) (map[string]interface{}, 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	obs, err := b.stationManager.TestTempestListen(ctx, st)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]interface{}{
+		"provider":      obs.Provider,
+		"provider_meta": obs.ProviderMeta,
+	}
+	if !obs.ObservedAt.IsZero() {
+		out["observed_at"] = obs.ObservedAt.UTC().Format(time.RFC3339)
+	}
+	return out, nil
+}
+
+func (b *Bridge) testStationMQTT(st config.Station) (map[string]interface{}, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	obs, err := b.stationManager.TestMQTTSubscribe(ctx, st)
 	if err != nil {
 		return nil, err
 	}

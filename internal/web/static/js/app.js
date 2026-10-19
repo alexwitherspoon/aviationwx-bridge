@@ -757,6 +757,8 @@ function onStationTypeChange() {
     const listenAddr = document.getElementById('stListenAddr');
     const listenPath = document.getElementById('stListenPath');
     const poll = document.getElementById('stPoll');
+    const brokerUrl = document.getElementById('stBrokerUrl');
+    const topic = document.getElementById('stTopic');
     if (davis) davis.hidden = isInterceptor || isTempest || isMqtt;
     if (discoverRow) discoverRow.hidden = isWeatherLinkIP;
     if (interceptor) interceptor.hidden = !isInterceptor;
@@ -775,6 +777,8 @@ function onStationTypeChange() {
             poll.value = String(min);
         }
     }
+    if (brokerUrl) brokerUrl.required = isMqtt;
+    if (topic) topic.required = isMqtt;
     if (hostHelp) {
         hostHelp.textContent = typ === 'ecowitt_gateway'
             ? 'Prefer a static IP. Discover probes GET /get_livedata_info on your LAN (/24-/30). Point the wind vane true north. Missing gateway time (common_list 0x18) skips weather upload.'

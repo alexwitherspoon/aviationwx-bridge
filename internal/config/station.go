@@ -14,6 +14,7 @@ const (
 	StationTypeHTTPInterceptor      = "http_interceptor"
 	StationTypeEcowittGateway       = "ecowitt_gateway"
 	StationTypeTempestUDP           = "tempest_udp"
+	StationTypeWeatherLinkIP        = "davis_weatherlink_ip"
 )
 
 // DefaultDavisPollIntervalSeconds is the Davis Local API current_conditions floor.
@@ -21,6 +22,11 @@ const DefaultDavisPollIntervalSeconds = 10
 
 // DefaultEcowittPollIntervalSeconds is the Ecowitt get_livedata_info poll floor.
 const DefaultEcowittPollIntervalSeconds = 10
+
+// DefaultWeatherLinkIPPollIntervalSeconds is the legacy Davis IP logger floor.
+// Each poll is a fresh TCP connect + wake + GETTIME + LOOP, so it is slower
+// than the HTTP poll providers.
+const DefaultWeatherLinkIPPollIntervalSeconds = 60
 
 // DefaultHTTPInterceptorListenAddr is the shared ingest bind for interceptor stations.
 const DefaultHTTPInterceptorListenAddr = "0.0.0.0:8090"
@@ -106,6 +112,10 @@ func NormalizeStationDefaults(st *Station) {
 		if st.PollIntervalSeconds <= 0 {
 			st.PollIntervalSeconds = DefaultEcowittPollIntervalSeconds
 		}
+	case StationTypeWeatherLinkIP:
+		if st.PollIntervalSeconds <= 0 {
+			st.PollIntervalSeconds = DefaultWeatherLinkIPPollIntervalSeconds
+		}
 	case StationTypeHTTPInterceptor:
 		st.ListenAddr = strings.TrimSpace(st.ListenAddr)
 		st.ListenPath = strings.TrimSpace(st.ListenPath)
@@ -141,6 +151,8 @@ func ValidateStation(st Station) error {
 		return validateDavisStation(st)
 	case StationTypeEcowittGateway:
 		return validateEcowittStation(st)
+	case StationTypeWeatherLinkIP:
+		return validateWeatherLinkIPStation(st)
 	case StationTypeHTTPInterceptor:
 		return validateHTTPInterceptorStation(st)
 	case StationTypeTempestUDP:
@@ -187,6 +199,16 @@ func validateTempestUDPStation(st Station) error {
 	}
 	if port < 0 || port > 65535 {
 		return fmt.Errorf("listen_addr port must be 0-65535 (got %d)", port)
+	}
+	return nil
+}
+
+func validateWeatherLinkIPStation(st Station) error {
+	if strings.TrimSpace(st.Host) == "" {
+		return fmt.Errorf("station host is required")
+	}
+	if st.PollIntervalSeconds > 0 && st.PollIntervalSeconds < DefaultWeatherLinkIPPollIntervalSeconds {
+		return fmt.Errorf("weatherlink_ip poll_interval_seconds must be >= %d", DefaultWeatherLinkIPPollIntervalSeconds)
 	}
 	return nil
 }

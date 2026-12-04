@@ -1056,12 +1056,19 @@ async function testStationPoll() {
             }
         }
         const ageFn = window.formatObservationAge || (() => '');
+        const isMQTT = type === 'mqtt';
         const obsNote = result.observed_at
-            ? `station time ${result.observed_at} (${ageFn(result.observed_at)})`
-            : 'no gateway time (readings will not upload until the gateway reports time)';
-        const reachableNote = isDavis
-            ? `Station reachable · ${transmitters.length} transmitter record(s)`
-            : 'Gateway reachable';
+            ? (isMQTT
+                ? `broker arrival time ${result.observed_at} (${ageFn(result.observed_at)})`
+                : `station time ${result.observed_at} (${ageFn(result.observed_at)})`)
+            : (isMQTT
+                ? 'no message captured (readings will not upload until a message arrives on the topic)'
+                : 'no gateway time (readings will not upload until the gateway reports time)');
+        const reachableNote = isMQTT
+            ? 'Broker subscription OK'
+            : isDavis
+                ? `Station reachable · ${transmitters.length} transmitter record(s)`
+                : 'Gateway reachable';
         resultDiv.innerHTML = `
             <div class="test-result success">✓ ${reachableNote} · ${escapeHtml(obsNote)}</div>
             ${result.provider_meta?.raw

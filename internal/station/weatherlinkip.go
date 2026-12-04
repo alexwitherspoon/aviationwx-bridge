@@ -117,6 +117,10 @@ func weatherLinkIPAddr(host string) (string, error) {
 	if _, _, err := net.SplitHostPort(host); err == nil {
 		return host, nil
 	}
+	// Bare hostname, IPv4, or IPv6. Strip optional brackets so JoinHostPort
+	// does not produce [[addr]]:port.
+	host = strings.TrimPrefix(host, "[")
+	host = strings.TrimSuffix(host, "]")
 	return net.JoinHostPort(host, fmt.Sprintf("%d", weatherLinkIPDefaultPort)), nil
 }
 
@@ -197,14 +201,26 @@ func parseVantageTime(raw []byte) (time.Time, bool) {
 	if len(raw) != 6 {
 		return time.Time{}, false
 	}
-	sec := int(int8(raw[0]))
-	minute := int(int8(raw[1]))
-	hr := int(int8(raw[2]))
-	day := int(int8(raw[3]))
-	mon := int(int8(raw[4]))
-	yr := int(int8(raw[5])) + 1900
-	if mon < 1 || mon > 12 || day < 1 || day > 31 || hr < 0 || hr > 23 || minute < 0 || minute > 59 || sec < 0 || sec > 60 {
+	sec := int(raw[0])
+	minute := int(raw[1])
+	hr := int(raw[2])
+	day := int(raw[3])
+	mon := int(raw[4])
+	// The year byte is the year minus 1900. Decode it unsigned: a signed
+	// cast turns 2028 (0x80) into a negative offset and decodes as 1772.
+	yr := int(raw[5]) + 1900
+	if yr < 2000 || yr > 2099 ||
+		mon < 1 || mon > 12 || day < 1 || day > 31 ||
+		hr > 23 || minute > 59 || sec > 59 {
 		return time.Time{}, false
 	}
-	return time.Date(yr, time.Month(mon), day, hr, minute, sec, 0, time.UTC), true
+	t := time.Date(yr, time.Month(mon), day, hr, minute, sec, 0, time.UTC)
+	// time.Date normalizes impossible dates (Feb 31 becomes Mar 3). Confirm
+	// every field survives the round-trip so a bad console clock is rejected
+	// instead of silently shifted to a nearby valid instant.
+	if t.Year() != yr || int(t.Month()) != mon || t.Day() != day ||
+		t.Hour() != hr || t.Minute() != minute || t.Second() != sec {
+		return time.Time{}, false
+	}
+	return t, true
 }

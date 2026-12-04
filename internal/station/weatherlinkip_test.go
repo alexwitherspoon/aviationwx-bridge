@@ -38,8 +38,58 @@ func TestParseVantageTime(t *testing.T) {
 	if !got.Equal(want) {
 		t.Fatalf("time = %v, want %v", got, want)
 	}
-	if _, ok := parseVantageTime([]byte{99, 99, 99, 99, 99, 125}); ok {
-		t.Fatal("expected invalid time")
+	// 2028: the year byte is 0x80. A signed cast would make it negative and
+	// decode as 1772; the unsigned decode must keep it in range.
+	got, ok = parseVantageTime([]byte{0, 0, 0, 1, 1, 128})
+	if !ok {
+		t.Fatal("2028 parse failed")
+	}
+	if !got.Equal(time.Date(2028, 1, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("2028 time = %v, want 2028-01-01", got)
+	}
+
+	// Impossible dates and out-of-range fields are rejected, not normalized.
+	invalid := [][]byte{
+		{99, 99, 99, 99, 99, 125}, // every field out of range
+		{60, 0, 0, 1, 1, 125},     // second 60
+		{0, 0, 0, 31, 2, 125},     // Feb 31 (time.Date would shift to Mar 3)
+		{0, 0, 0, 31, 4, 125},     // Apr 31 (time.Date would shift to May 1)
+		{0, 0, 0, 1, 1, 99},       // 1999, before the supported range
+		{0, 0, 0, 1, 1, 200},      // 2100, after the supported range
+	}
+	for _, raw := range invalid {
+		if _, ok := parseVantageTime(raw); ok {
+			t.Fatalf("expected invalid time for %v", raw)
+		}
+	}
+}
+
+func TestWeatherLinkIPAddr(t *testing.T) {
+	cases := []struct {
+		host string
+		want string
+	}{
+		{"192.168.1.50", "192.168.1.50:22222"},
+		{"weather.example.com", "weather.example.com:22222"},
+		{"[::1]", "[::1]:22222"},
+		{"[fe80::1]", "[fe80::1]:22222"},
+	}
+	for _, c := range cases {
+		got, err := weatherLinkIPAddr(c.host)
+		if err != nil {
+			t.Fatalf("weatherLinkIPAddr(%q) error: %v", c.host, err)
+		}
+		if got != c.want {
+			t.Fatalf("weatherLinkIPAddr(%q) = %q, want %q", c.host, got, c.want)
+		}
+		// The result must be dialable: SplitHostPort must accept it.
+		if _, _, err := net.SplitHostPort(got); err != nil {
+			t.Fatalf("weatherLinkIPAddr(%q) = %q is not dialable: %v", c.host, got, err)
+		}
+	}
+
+	if _, err := weatherLinkIPAddr("   "); err == nil {
+		t.Fatal("expected error for blank host")
 	}
 }
 

@@ -613,7 +613,7 @@ function getStationFormHtml(st = null) {
                                ${showHostPoll ? 'required' : ''}>
                         <p class="form-help" id="stHostHelp">${hostHelp}</p>
                     </div>
-                    <div class="form-group">
+                    <div class="form-group" id="stationDiscoverRow" ${isWeatherLinkIP ? 'hidden' : ''}>
                         <label for="stDiscoverSubnet">Discover network (CIDR)</label>
                         <div class="form-row" style="align-items:flex-end;gap:var(--space-sm)">
                             <div style="flex:1">
@@ -709,6 +709,7 @@ function onStationTypeChange() {
     const isTempest = typ === 'tempest_udp';
     const isWeatherLinkIP = typ === 'davis_weatherlink_ip';
     const davis = document.getElementById('stationDavisFields');
+    const discoverRow = document.getElementById('stationDiscoverRow');
     const interceptor = document.getElementById('stationInterceptorFields');
     const tempest = document.getElementById('stationTempestFields');
     const txid = document.getElementById('stationTxidSection');
@@ -719,6 +720,7 @@ function onStationTypeChange() {
     const listenPath = document.getElementById('stListenPath');
     const poll = document.getElementById('stPoll');
     if (davis) davis.hidden = isInterceptor || isTempest;
+    if (discoverRow) discoverRow.hidden = isWeatherLinkIP;
     if (interceptor) interceptor.hidden = !isInterceptor;
     if (tempest) tempest.hidden = !isTempest;
     if (txid) txid.hidden = !isDavis;

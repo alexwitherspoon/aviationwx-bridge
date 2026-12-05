@@ -217,6 +217,12 @@ func (m *Manager) SyncFromConfig() {
 	}
 	m.mu.Unlock()
 
+	// Stop removed MQTT sources before the postMu prune so a delivery worker
+	// cannot requeue a failed observation for a deleted station between the
+	// prune and Stop. Stop drains the worker, so no in-flight delivery can
+	// requeue after the prune.
+	m.syncMQTTSources(wanted)
+
 	// Hub syncs run before the postMu section: a rebuild stops the old hub,
 	// and its in-flight post holds postMu for up to the post timeout. Running
 	// the ring prune first would make the rebuild wait on that post, while the
@@ -224,7 +230,6 @@ func (m *Manager) SyncFromConfig() {
 	// need. The two sections use independent locks, so the order is free.
 	m.syncInterceptorHub(wanted)
 	m.syncTempestHub(wanted)
-	m.syncMQTTSources(wanted)
 
 	m.postMu.Lock()
 	keep := make(map[string]struct{}, len(wanted))

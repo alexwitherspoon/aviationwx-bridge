@@ -1,7 +1,9 @@
 package station
 
 import (
+	"context"
 	"encoding/json"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -202,5 +204,181 @@ func TestMQTTSourceStatusKeepsPayloadDegradation(t *testing.T) {
 	s = status()
 	if s.Degraded || s.LastPollError != "" {
 		t.Fatalf("reconnect left a connectivity degradation: degraded=%v err=%q", s.Degraded, s.LastPollError)
+	}
+}
+
+// TestMQTTStartAfterStopIsNoop pins the removal race: once a source is stopped
+// (a config change removed the station), a Start that was already in flight
+// must not leave a live subscription retrying in the background.
+func TestMQTTStartAfterStopIsNoop(t *testing.T) {
+	t.Run("stopped before Start returns nil with no client", func(t *testing.T) {
+		cfg := config.Station{ID: "st-mqtt", Type: config.StationTypeMQTT, BrokerURL: "tcp://localhost:1883", Topic: "weather/t"}
+		s := newMQTTSource(context.Background(), cfg, nil, nil)
+		s.Stop()
+
+		if err := s.Start(); err != nil {
+			t.Fatalf("Start after Stop = %v, want nil", err)
+		}
+		s.mu.Lock()
+		c := s.client
+		s.mu.Unlock()
+		if c != nil {
+			t.Fatal("Start after Stop assigned a client")
+		}
+	})
+
+	t.Run("Stop during connect retry is bounded and Start yields nil", func(t *testing.T) {
+		// A refused port fails the dial instantly, so the retry loop is
+		// sleeping, not mid-dial. A blackholed address would hang the dial.
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := l.Addr().String()
+		l.Close()
+
+		cfg := config.Station{ID: "st-mqtt", Type: config.StationTypeMQTT, BrokerURL: "tcp://" + addr, Topic: "weather/t"}
+		s := newMQTTSource(context.Background(), cfg, nil, nil)
+
+		startErr := make(chan error, 1)
+		go func() {
+			startErr <- s.Start()
+		}()
+
+		// Let the first dial fail so the retry loop is mid-sleep when Stop lands.
+		time.Sleep(200 * time.Millisecond)
+
+		// Above the 5s ConnectRetryInterval bound: Stop must not sit out the
+		// retry, and Start must yield once the retry bails.
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		stopDone := make(chan struct{})
+		go func() {
+			s.Stop()
+			close(stopDone)
+		}()
+		select {
+		case <-stopDone:
+		case <-ctx.Done():
+			t.Fatal("Stop did not return within the deadline")
+		}
+
+		select {
+		case err := <-startErr:
+			if err != nil {
+				t.Fatalf("Start after Stop = %v, want nil", err)
+			}
+		case <-ctx.Done():
+			t.Fatal("Start did not return after Stop")
+		}
+
+		// No live connection may survive: the connect never succeeded, and the
+		// retry bailed once it saw the source was stopped.
+		s.mu.Lock()
+		c := s.client
+		s.mu.Unlock()
+		if c == nil {
+			t.Fatal("expected a client to have been assigned before Stop")
+		}
+		deadline := time.Now().Add(time.Second)
+		for c.IsConnectionOpen() && time.Now().Before(deadline) {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if c.IsConnectionOpen() {
+			t.Error("connection is still open after Stop")
+		}
+	})
+}
+
+// TestMQTTOfflineDeliveryKeepsConnectivityError pins the delivery-side half of
+// the LANOK ownership rule: a queued message that runs after the broker dropped
+// must not flip a disconnected source back online, and a data error while
+// offline must not overwrite the real (connectivity) reason.
+func TestMQTTOfflineDeliveryKeepsConnectivityError(t *testing.T) {
+	svc, err := config.NewService(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := svc.AddStation(config.Station{
+		ID:        "st-mqtt",
+		Name:      "MQTT",
+		Type:      config.StationTypeMQTT,
+		BrokerURL: "tcp://localhost:1883",
+		Topic:     "weather/t",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Unconfigured poster keeps the test on the status path only: no POST.
+	mgr := NewManager(ManagerConfig{ConfigService: svc, Poster: &fakePoster{}})
+
+	status := func() StationStatus {
+		for _, s := range mgr.StatusSnapshot() {
+			if s.ID == st.ID {
+				return s
+			}
+		}
+		t.Fatal("station status missing")
+		return StationStatus{}
+	}
+
+	now := time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC)
+	obs, err := buildMQTTObservation(st, "weather/t", []byte(`{"temp":72.5,"humidity":40}`), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A queued delivery that runs after the broker dropped must not flip the
+	// source online or clear the connectivity error; it still records that data
+	// arrived.
+	mgr.setStatus(st.ID, func(s *StationStatus) {
+		s.ID = st.ID
+		s.LANOK = false
+		s.Degraded = true
+		s.LastPollError = "mqtt: broker connection lost"
+	})
+	mgr.deliverMQTTObservation(context.Background(), st, obs, now)
+	s := status()
+	if s.LANOK {
+		t.Fatal("offline delivery flipped the source online")
+	}
+	if s.LastPollError != "mqtt: broker connection lost" {
+		t.Fatalf("offline delivery cleared the connectivity error: %q", s.LastPollError)
+	}
+	if !s.Degraded {
+		t.Fatal("offline delivery cleared the degradation")
+	}
+	if !s.LastPollAt.Equal(now) {
+		t.Errorf("LastPollAt = %v, want %v", s.LastPollAt, now)
+	}
+	if !s.LastObservedAt.Equal(now) {
+		t.Errorf("LastObservedAt = %v, want %v", s.LastObservedAt, now)
+	}
+
+	// A malformed payload while offline records no status at all: the source is
+	// already degraded for the real reason, so a data error must not overwrite
+	// it.
+	sentinel := now.Add(-time.Hour)
+	mgr.setStatus(st.ID, func(s *StationStatus) {
+		s.ID = st.ID
+		s.LANOK = false
+		s.Degraded = true
+		s.LastPollError = "mqtt: broker connection lost"
+		s.LastPollAt = sentinel
+	})
+	mgr.mqttHandler(st)(context.Background(), "weather/t", []byte("not-json"), now)
+	s = status()
+	if s.LANOK {
+		t.Fatal("offline malformed payload flipped the source online")
+	}
+	if !s.Degraded {
+		t.Fatal("offline malformed payload cleared the degradation")
+	}
+	if s.LastPollError != "mqtt: broker connection lost" {
+		t.Fatalf("offline malformed payload overwrote the connectivity error: %q", s.LastPollError)
+	}
+	if !s.LastPollAt.Equal(sentinel) {
+		t.Errorf("offline malformed payload wrote LastPollAt = %v, want unchanged %v", s.LastPollAt, sentinel)
 	}
 }

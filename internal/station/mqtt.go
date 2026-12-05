@@ -132,8 +132,16 @@ type MQTTSource struct {
 	// msgCh is a single-slot latest-wins queue between the paho callback and
 	// the delivery worker, so a slow POST never blocks MQTT dispatch and the
 	// arrival timestamp records when the message actually arrived.
-	msgCh      chan mqttMessage
-	handle     func(topic string, payload []byte, receivedAt time.Time)
+	msgCh  chan mqttMessage
+	handle func(ctx context.Context, topic string, payload []byte, receivedAt time.Time)
+
+	// postCtx bounds the source's in-flight weather POSTs. It is parented on
+	// the manager's run context and canceled by Stop, so a removal that lands
+	// mid-POST aborts the POST instead of blocking teardown on the post
+	// timeout.
+	postCtx    context.Context
+	postCancel context.CancelFunc
+
 	stopOnce   sync.Once
 	done       chan struct{}
 	workerDone chan struct{}
@@ -146,12 +154,18 @@ type mqttMessage struct {
 	receivedAt time.Time
 }
 
-func newMQTTSource(cfg config.Station, handle func(topic string, payload []byte, receivedAt time.Time), status func(lanOK bool, msg string)) *MQTTSource {
+// newMQTTSource builds a source whose weather POSTs are parented on ctx.
+// Canceling ctx aborts in-flight POSTs, which is how Stop and a config-change
+// removal bound teardown instead of waiting on the post timeout.
+func newMQTTSource(ctx context.Context, cfg config.Station, handle func(ctx context.Context, topic string, payload []byte, receivedAt time.Time), status func(lanOK bool, msg string)) *MQTTSource {
+	postCtx, cancel := context.WithCancel(ctx)
 	s := &MQTTSource{
 		cfg:        cfg,
 		handle:     handle,
 		status:     status,
 		msgCh:      make(chan mqttMessage, 1),
+		postCtx:    postCtx,
+		postCancel: cancel,
 		done:       make(chan struct{}),
 		workerDone: make(chan struct{}),
 	}
@@ -205,7 +219,7 @@ func (s *MQTTSource) deliverLoop() {
 				return
 			default:
 			}
-			s.handle(m.topic, m.payload, m.receivedAt)
+			s.handle(s.postCtx, m.topic, m.payload, m.receivedAt)
 		}
 	}
 }
@@ -244,9 +258,12 @@ func (s *MQTTSource) Start() error {
 		return nil
 	}
 	s.client = client
-	s.mu.Unlock()
-
+	// Initiate the connect under the lock so a concurrent Stop cannot slip in
+	// between the stopped-check and Connect and leave a removed source
+	// retrying in the background. Connect is non-blocking; it only kicks off
+	// the connect goroutine.
 	tok := client.Connect()
+	s.mu.Unlock()
 
 	// Watchdog for the silent-failure gap: with ConnectRetry on, a failed
 	// initial connect (unreachable broker, rejected credentials) retries in
@@ -289,6 +306,9 @@ func (s *MQTTSource) Stop() {
 		if c != nil {
 			c.Disconnect(mqttDisconnectQuiesceMs)
 		}
+		// Abort any in-flight POST before waiting on the worker, so teardown
+		// does not sit out the post timeout.
+		s.postCancel()
 		close(s.done)
 		<-s.workerDone
 	})
@@ -455,7 +475,7 @@ func (m *Manager) syncMQTTSources(wanted map[string]config.Station) {
 		if _, running := m.mqttSources[id]; running {
 			continue
 		}
-		src := newMQTTSource(st, m.mqttHandler(st), m.mqttSourceStatus(st))
+		src := newMQTTSource(m.runCtx, st, m.mqttHandler(st), m.mqttSourceStatus(st))
 		m.mqttSources[id] = src
 		go func(id string, src *MQTTSource) {
 			if err := src.Start(); err != nil {
@@ -496,15 +516,23 @@ func (m *Manager) mqttSourceStatus(st config.Station) func(lanOK bool, msg strin
 }
 
 // mqttHandler returns the deliver callback for a station's subscription. It
-// thins to the global emit ceiling and forwards each fresh publish.
-func (m *Manager) mqttHandler(st config.Station) func(topic string, payload []byte, receivedAt time.Time) {
-	return func(topic string, payload []byte, receivedAt time.Time) {
+// thins to the global emit ceiling and forwards each fresh publish. The
+// delivery worker passes the source's postCtx through so Stop or a
+// config-change removal can abort an in-flight POST.
+func (m *Manager) mqttHandler(st config.Station) func(ctx context.Context, topic string, payload []byte, receivedAt time.Time) {
+	return func(ctx context.Context, topic string, payload []byte, receivedAt time.Time) {
 		// Validate before consuming the emit budget so a malformed publish does
 		// not throttle the following valid one.
 		obs, err := buildMQTTObservation(st, topic, payload, receivedAt)
 		if err != nil {
+			// A payload error is a data problem, not a connectivity one: the
+			// broker connection is what LANOK tracks, so leave it alone. Only
+			// record the payload degradation while connectivity is healthy;
+			// while offline the source is already degraded for the real reason.
 			m.setStatus(st.ID, func(s *StationStatus) {
-				s.LANOK = true
+				if !s.LANOK {
+					return
+				}
 				s.Degraded = true
 				s.LastPollAt = receivedAt.UTC()
 				s.LastPollError = err.Error()
@@ -523,13 +551,15 @@ func (m *Manager) mqttHandler(st config.Station) func(topic string, payload []by
 		m.mqttLastEmit[st.ID] = receivedAt
 		m.mu.Unlock()
 
-		m.deliverMQTTObservation(st, obs, receivedAt.UTC())
+		m.deliverMQTTObservation(ctx, st, obs, receivedAt.UTC())
 	}
 }
 
 // deliverMQTTObservation records status and posts a received observation,
-// mirroring the interceptor live-ingest path.
-func (m *Manager) deliverMQTTObservation(st config.Station, obs *Observation, now time.Time) {
+// mirroring the interceptor live-ingest path. The source's postCtx bounds the
+// POST so Stop or a config-change removal aborts it instead of blocking on
+// the post timeout.
+func (m *Manager) deliverMQTTObservation(ctx context.Context, st config.Station, obs *Observation, now time.Time) {
 	entry := PayloadLogEntry{
 		At:         now,
 		ObservedAt: obs.ObservedAt,
@@ -540,18 +570,25 @@ func (m *Manager) deliverMQTTObservation(st config.Station, obs *Observation, no
 		entry.Raw = obs.ProviderMeta["raw"]
 	}
 
+	// A delivered observation proves the broker is reachable, but LANOK is
+	// owned by the connection callbacks: a queued message can run after the
+	// connection dropped, and it must not flip a disconnected source back
+	// online. While connectivity is healthy, a good delivery clears any
+	// payload degradation; while offline it leaves the connectivity error
+	// in place.
 	m.setStatus(st.ID, func(s *StationStatus) {
-		s.LANOK = true
-		s.Degraded = false
+		if s.LANOK {
+			s.Degraded = false
+			s.LastPollError = ""
+		}
 		s.WaitingForTxid = false
 		s.LastPollAt = now
-		s.LastPollError = ""
 		s.LastObservedAt = obs.ObservedAt
 	})
 
 	if m.poster != nil && m.poster.APIConfigured() {
-		ctx, cancel := context.WithTimeout(context.Background(), weatherPostTimeout)
-		postErr := m.postObservation(ctx, st, obs)
+		postCtx, cancel := context.WithTimeout(ctx, weatherPostTimeout)
+		postErr := m.postObservation(postCtx, st, obs)
 		cancel()
 		posted := postErr == nil
 		entry.Posted = &posted

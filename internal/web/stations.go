@@ -197,6 +197,18 @@ func (s *Server) updateStation(w http.ResponseWriter, r *http.Request, stationID
 			if err := json.Unmarshal(v, &u); err != nil {
 				return fmt.Errorf("broker_url: %w", err)
 			}
+			// A broker change must not carry the stored password to the new
+			// broker: the password was entered for the old endpoint. Clear it
+			// so the next connect does not send an old credential to a new one.
+			// Compare normalized forms (default port filled in) so a portless
+			// re-entry of the same broker is not mistaken for a change. A new
+			// password in the same request still applies, since the password
+			// block runs after this one.
+			probe := config.Station{Type: st.Type, BrokerURL: u}
+			config.NormalizeStationDefaults(&probe)
+			if probe.BrokerURL != st.BrokerURL {
+				st.Password = ""
+			}
 			st.BrokerURL = u
 		}
 		if v, ok := raw["topic"]; ok {

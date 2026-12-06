@@ -3,12 +3,14 @@ package station
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/config"
+	paho "github.com/eclipse/paho.mqtt.golang"
 )
 
 func TestBuildMQTTObservation(t *testing.T) {
@@ -380,5 +382,165 @@ func TestMQTTOfflineDeliveryKeepsConnectivityError(t *testing.T) {
 	}
 	if !s.LastPollAt.Equal(sentinel) {
 		t.Errorf("offline malformed payload wrote LastPollAt = %v, want unchanged %v", s.LastPollAt, sentinel)
+	}
+}
+
+// TestMQTTSupersededSourceStatusIsBound pins the instance-binding fix: when a
+// config change replaces a station's MQTT source, a stale watchdog or
+// connection-lost callback from the removed source must not degrade the
+// replacement. syncMQTTSources starts the replacement before stopping the old
+// one, so a delayed event from the old source can land while the replacement
+// is live, and deliverMQTTObservation never reasserts LANOK, so the
+// degradation would otherwise stick.
+func TestMQTTSupersededSourceStatusIsBound(t *testing.T) {
+	svc, err := config.NewService(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := svc.AddStation(config.Station{
+		ID:        "st-mqtt",
+		Name:      "MQTT",
+		Type:      config.StationTypeMQTT,
+		Enabled:   true,
+		BrokerURL: "tcp://localhost:1883",
+		Topic:     "weather/t",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(ManagerConfig{ConfigService: svc, Poster: &fakePoster{configured: true}})
+	defer mgr.Stop()
+
+	mgr.SyncFromConfig()
+	first := mgr.mqttSources[st.ID]
+	if first == nil {
+		t.Fatal("no MQTT source registered after sync")
+	}
+
+	// Change the topic so the next sync replaces the source.
+	if err := svc.UpdateStation(st.ID, func(s *config.Station) error {
+		s.Topic = "weather/t2"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mgr.SyncFromConfig()
+	replacement := mgr.mqttSources[st.ID]
+	if replacement == nil {
+		t.Fatal("no replacement MQTT source after supersede")
+	}
+	if replacement == first {
+		t.Fatal("topic change did not replace the source")
+	}
+
+	status := func() StationStatus {
+		for _, s := range mgr.StatusSnapshot() {
+			if s.ID == st.ID {
+				return s
+			}
+		}
+		t.Fatal("station status missing")
+		return StationStatus{}
+	}
+
+	// Baseline: the replacement is healthy.
+	mgr.setStatus(st.ID, func(s *StationStatus) {
+		s.ID = st.ID
+		s.LANOK = true
+		s.Degraded = false
+		s.LastPollError = ""
+	})
+
+	// A stale connection-lost event from the removed source is a no-op: it is
+	// no longer the registered source for this station.
+	first.status(false, "broker connection lost")
+	s := status()
+	if !s.LANOK {
+		t.Fatal("stale callback from the removed source flipped the replacement offline")
+	}
+	if s.Degraded {
+		t.Fatal("stale callback from the removed source degraded the replacement")
+	}
+	if s.LastPollError != "" {
+		t.Fatalf("stale callback from the removed source set an error: %q", s.LastPollError)
+	}
+
+	// The replacement's own callback still applies, so the binding is
+	// per-instance, not broken by the supersede.
+	replacement.status(false, "broker connection lost")
+	s = status()
+	if s.LANOK {
+		t.Fatal("replacement's own callback did not mark it offline")
+	}
+	if !s.Degraded {
+		t.Fatal("replacement's own callback did not degrade it")
+	}
+	if s.LastPollError != "mqtt: broker connection lost" {
+		t.Fatalf("replacement's own callback set the wrong error: %q", s.LastPollError)
+	}
+}
+
+// fakeMQTTClient is a paho.Client stub for the connection-lost handler. Only
+// IsConnectionOpen is exercised; the rest are inert.
+type fakeMQTTClient struct {
+	open bool
+}
+
+func (f *fakeMQTTClient) IsConnected() bool      { return f.open }
+func (f *fakeMQTTClient) IsConnectionOpen() bool { return f.open }
+func (f *fakeMQTTClient) Connect() paho.Token    { return nil }
+func (f *fakeMQTTClient) Disconnect(quiesce uint) {
+}
+func (f *fakeMQTTClient) Publish(topic string, qos byte, retained bool, payload interface{}) paho.Token {
+	return nil
+}
+func (f *fakeMQTTClient) Subscribe(topic string, qos byte, callback paho.MessageHandler) paho.Token {
+	return nil
+}
+func (f *fakeMQTTClient) SubscribeMultiple(filters map[string]byte, callback paho.MessageHandler) paho.Token {
+	return nil
+}
+func (f *fakeMQTTClient) Unsubscribe(topics ...string) paho.Token { return nil }
+func (f *fakeMQTTClient) AddRoute(topic string, callback paho.MessageHandler) {
+}
+func (f *fakeMQTTClient) DeleteRoute(topic string) {}
+func (f *fakeMQTTClient) OptionsReader() paho.ClientOptionsReader {
+	return paho.ClientOptionsReader{}
+}
+
+// TestMQTTConnectionLostIgnoresStaleReconnect pins the IsConnectionOpen guard:
+// paho fires OnConnectionLost in a goroutine, so a loss that lands after an
+// auto-reconnect has already re-established the connection must not mark a
+// healthy source degraded. A real loss (client no longer open) still reports.
+func TestMQTTConnectionLostIgnoresStaleReconnect(t *testing.T) {
+	type report struct {
+		lanOK bool
+		msg   string
+	}
+	var reports []report
+	status := func(lanOK bool, msg string) {
+		reports = append(reports, report{lanOK: lanOK, msg: msg})
+	}
+	cfg := config.Station{ID: "st-mqtt", Type: config.StationTypeMQTT, BrokerURL: "tcp://localhost:1883", Topic: "weather/t"}
+	s := newMQTTSource(context.Background(), cfg, nil, status)
+	defer s.Stop()
+
+	// Stale loss after a successful reconnect: the client is open again, so
+	// the handler must not report.
+	s.connectionLost(&fakeMQTTClient{open: true}, errors.New("read tcp: connection reset by peer"))
+	if len(reports) != 0 {
+		t.Fatalf("stale connection loss reported %d times, want 0", len(reports))
+	}
+
+	// A real loss: the client is no longer open, so the handler reports.
+	s.connectionLost(&fakeMQTTClient{open: false}, errors.New("read tcp: connection reset by peer"))
+	if len(reports) != 1 {
+		t.Fatalf("real connection loss reported %d times, want 1", len(reports))
+	}
+	if reports[0].lanOK {
+		t.Fatal("real connection loss reported lanOK=true")
+	}
+	if reports[0].msg != "broker connection lost" {
+		t.Fatalf("real connection loss reported msg %q, want %q", reports[0].msg, "broker connection lost")
 	}
 }

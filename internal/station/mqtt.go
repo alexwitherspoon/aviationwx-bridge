@@ -126,7 +126,8 @@ type MQTTSource struct {
 	// an untracked subscription after removal.
 	stopped bool
 	// status reports broker connectivity health to the manager; false marks
-	// the station degraded.
+	// the station degraded. Set by the caller after the source is registered
+	// in the manager, so it can be bound to the source instance.
 	status func(lanOK bool, msg string)
 
 	// msgCh is a single-slot latest-wins queue between the paho callback and
@@ -178,6 +179,18 @@ func (s *MQTTSource) reportStatus(lanOK bool, msg string) {
 	if s.status != nil {
 		s.status(lanOK, msg)
 	}
+}
+
+// connectionLost reports a broker disconnect. paho fires the handler in a
+// goroutine, so a loss that lands after an auto-reconnect has already
+// re-established the connection would otherwise mark a healthy source
+// degraded. IsConnectionOpen tells the two apart: a real loss leaves the
+// client reconnecting, a stale one finds the connection open again.
+func (s *MQTTSource) connectionLost(c paho.Client, _ error) {
+	if c.IsConnectionOpen() {
+		return
+	}
+	s.reportStatus(false, "broker connection lost")
 }
 
 // enqueue hands a message to the delivery worker without blocking the paho
@@ -237,9 +250,7 @@ func (s *MQTTSource) Start() error {
 		}
 		s.reportStatus(true, "")
 	})
-	opts.SetConnectionLostHandler(func(_ paho.Client, err error) {
-		s.reportStatus(false, "broker connection lost")
-	})
+	opts.SetConnectionLostHandler(s.connectionLost)
 	opts.SetDefaultPublishHandler(func(_ paho.Client, m paho.Message) {
 		if m.Retained() {
 			return
@@ -475,8 +486,9 @@ func (m *Manager) syncMQTTSources(wanted map[string]config.Station) {
 		if _, running := m.mqttSources[id]; running {
 			continue
 		}
-		src := newMQTTSource(m.runCtx, st, m.mqttHandler(st), m.mqttSourceStatus(st))
+		src := newMQTTSource(m.runCtx, st, m.mqttHandler(st), nil)
 		m.mqttSources[id] = src
+		src.status = m.boundMQTTSourceStatus(st, src)
 		go func(id string, src *MQTTSource) {
 			if err := src.Start(); err != nil {
 				m.log.Warn("mqtt connect failed", "station", id, "error", err)
@@ -512,6 +524,25 @@ func (m *Manager) mqttSourceStatus(st config.Station) func(lanOK bool, msg strin
 				s.LastPollError = "mqtt: " + msg
 			}
 		})
+	}
+}
+
+// boundMQTTSourceStatus wraps mqttSourceStatus with a liveness check. A
+// source's watchdog or connection-lost callback can fire after the source has
+// been replaced or removed (syncMQTTSources starts the replacement before
+// stopping the old one), and a stale "degraded" event from the removed source
+// would land on the replacement's station with no delivery left to clear it.
+// The callback no-ops once the source is no longer the registered one.
+func (m *Manager) boundMQTTSourceStatus(st config.Station, src *MQTTSource) func(lanOK bool, msg string) {
+	base := m.mqttSourceStatus(st)
+	return func(lanOK bool, msg string) {
+		m.mu.Lock()
+		alive := m.mqttSources[st.ID] == src
+		m.mu.Unlock()
+		if !alive {
+			return
+		}
+		base(lanOK, msg)
 	}
 }
 

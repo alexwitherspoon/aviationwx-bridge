@@ -10,8 +10,11 @@ services:
         - GIT_COMMIT=${GIT_COMMIT:-dev}
     container_name: aviationwx-org-bridge
     restart: unless-stopped  # Auto-restart on crash
-    ports:
-      - "1229:1229"  # Web console
+    # Host networking: the Tempest hub broadcasts UDP to 255.255.255.255:50222 and the
+    # interceptor listens on TCP 8090. The default bridge forwards neither LAN broadcasts
+    # nor those ports, so a published-port setup can never receive station ingest. The
+    # console on 1229 is still reachable at the host's own address.
+    network_mode: host
     volumes:
       - ./data:/data  # Persistent config (new structure: global.json + cameras/)
     tmpfs:
@@ -39,12 +42,9 @@ services:
       # Logging
       - AVIATIONWX_LOG_LEVEL=${AVIATIONWX_LOG_LEVEL:-info}
       # exiftool is used for EXIF reading/writing (included in Docker image)
-    # Sysctls for TCP keep-alive (helps with slow/unreliable networks)
-    # These prevent routers/firewalls from dropping connections during slow uploads
-    sysctls:
-      - net.ipv4.tcp_keepalive_time=30      # Start probes after 30s idle (aggressive for unreliable networks)
-      - net.ipv4.tcp_keepalive_intvl=10     # Probe every 10s
-      - net.ipv4.tcp_keepalive_probes=6     # 6 probes before giving up (60s total)
+    # TCP keep-alive: with host networking the container shares the host network
+    # namespace, so the host's own net.ipv4.tcp_keepalive_* values govern outbound
+    # connections. Docker rejects net.* sysctls in host network mode.
     # Health check to detect crashes
     healthcheck:
       test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:1229/readyz"]

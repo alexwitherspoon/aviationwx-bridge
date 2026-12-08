@@ -98,7 +98,8 @@ action_rollback() {
         docker run -d \
             --name "$CONTAINER_NAME" \
             --restart no \
-            -p 1229:1229 \
+            `# Host networking: Tempest UDP 50222 broadcast + interceptor TCP 8090 (see aviationwx-container-start.sh)` \
+            --network host \
             -v "${DATA_DIR}:/data" \
             --tmpfs /dev/shm:size=200m \
             --health-cmd='wget --no-verbose --tries=1 --spider http://127.0.0.1:1229/readyz || exit 1' \

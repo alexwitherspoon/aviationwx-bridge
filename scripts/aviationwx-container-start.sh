@@ -3,7 +3,7 @@
 # Started by systemd after boot-update; also used by aviationwx-supervisor.sh on update/rollback.
 # Optional first argument: image tag to run (defaults to /data/aviationwx/last-known-good.txt).
 # Version: 2.4
-# Features: Dynamic resource limits; AVIATIONWX_TMPFS_SIZE override; optional image tag; /readyz healthcheck; TCP keepalive sysctls
+# Features: Dynamic resource limits; AVIATIONWX_TMPFS_SIZE override; optional image tag; /readyz healthcheck; host networking
 
 set -euo pipefail
 
@@ -241,13 +241,10 @@ docker run -d \
     `# Web UI one-click updates (host supervisor consumes /data/trigger-update; override with AVIATIONWX_SELF_UPDATE=0)` \
     -e "AVIATIONWX_SELF_UPDATE=${AVIATIONWX_SELF_UPDATE:-1}" \
     \
-    `# Network and volumes` \
-    -p 1229:1229 \
+    `# Host networking: the Tempest hub broadcasts UDP to 255.255.255.255:50222 and the interceptor listens on TCP 8090. The default bridge forwards neither LAN broadcasts nor those ports, so the container would never see them. Host net also means the host's own kernel TCP keepalive values apply; Docker rejects net.* sysctls in host network mode, so they are dropped here.` \
+    --network host \
     -v "${DATA_DIR}:/data" \
     --tmpfs "/dev/shm:size=${TMPFS_SPEC}" \
-    --sysctl net.ipv4.tcp_keepalive_time=30 \
-    --sysctl net.ipv4.tcp_keepalive_intvl=10 \
-    --sysctl net.ipv4.tcp_keepalive_probes=6 \
     \
     `# Health check` \
     --health-cmd='wget --no-verbose --tries=1 --spider http://127.0.0.1:1229/readyz || exit 1' \

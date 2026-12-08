@@ -59,7 +59,7 @@ docker pull ghcr.io/alexwitherspoon/aviationwx-org-bridge:latest
 docker run -d \
   --name aviationwx-org-bridge \
   --restart=unless-stopped \
-  -p 1229:1229 \
+  --network host \
   -v /opt/aviationwx/data:/data \
   --tmpfs /dev/shm:size=200m \
   ghcr.io/alexwitherspoon/aviationwx-org-bridge:latest
@@ -73,8 +73,7 @@ services:
     image: ghcr.io/alexwitherspoon/aviationwx-org-bridge:latest
     container_name: aviationwx-org-bridge
     restart: unless-stopped
-    ports:
-      - "1229:1229"
+    network_mode: host
     volumes:
       - ./data:/data
     tmpfs:

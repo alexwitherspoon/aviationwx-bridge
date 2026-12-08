@@ -15,8 +15,11 @@ import (
 
 const tempestAPIMeta = "weatherflow_tempest_udp_v1"
 
-// errTempestNoObsTime marks a Tempest datagram with no observation epoch
-// (device_status / hub_status); it is a status heartbeat, not a fault.
+// errTempestNoObsTime marks a Tempest datagram with no observation epoch. In
+// the live path the type gate already restricts this to obs_st, so it is a
+// malformed full report: the POST is skipped and the station is marked
+// degraded. The console Test capture treats it as "not the report yet" and
+// keeps listening.
 var errTempestNoObsTime = errors.New("tempest datagram has no observation time")
 
 // tempestForwardedType is the only datagram the bridge forwards. obs_st is
@@ -222,7 +225,12 @@ func (h *TempestHub) handleDatagram(b []byte) {
 	obs, err := buildTempestObservation(st, b)
 	if err != nil {
 		if errors.Is(err, errTempestNoObsTime) {
-			return // status-only datagram: not an observation, not a fault
+			// An obs_st with no observation epoch is a malformed full report,
+			// not a status heartbeat: skip the POST and mark the station
+			// degraded so the console shows the link is up but the report is
+			// unusable, rather than silently staying healthy.
+			h.mgr.noteMissingTempestObsTime(st, b, time.Now().UTC())
+			return
 		}
 		h.mgr.setStatus(st.ID, func(s *StationStatus) {
 			s.Degraded = true
@@ -293,6 +301,36 @@ func (m *Manager) handleTempestObservation(st config.Station, obs *Observation) 
 		}
 	}
 	m.notePayload(entry)
+}
+
+// noteMissingTempestObsTime records a full obs_st report that carried no
+// observation epoch: the station is reachable (LANOK stays true) but the
+// report is unusable, so it is marked degraded and the POST is skipped.
+// Mirrors noteMissingInterceptorDateutc.
+func (m *Manager) noteMissingTempestObsTime(st config.Station, raw json.RawMessage, now time.Time) {
+	msg := "malformed obs_st: no observation time; skipped weather POST"
+	m.setStatus(st.ID, func(s *StationStatus) {
+		s.LANOK = true
+		s.Degraded = true
+		s.WaitingForTxid = false
+		s.LastPollAt = now
+		s.LastPollError = msg
+		s.LastObservedAt = time.Time{}
+	})
+	entry := PayloadLogEntry{
+		At:        now,
+		StationID: st.ID,
+		LANOK:     true,
+		Message:   msg,
+	}
+	if len(raw) > 0 {
+		var rawMap interface{}
+		if err := json.Unmarshal(raw, &rawMap); err == nil {
+			entry.Raw = rawMap
+		}
+	}
+	m.notePayload(entry)
+	m.log.Info("tempest ingest skipped POST", "station", st.ID, "reason", "no_obs_time")
 }
 
 // tempestTestCaptureTimeout bounds how long the console Test listens for a

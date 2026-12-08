@@ -223,6 +223,16 @@ func (s *Server) updateStation(w http.ResponseWriter, r *http.Request, stationID
 			if err := json.Unmarshal(v, &user); err != nil {
 				return fmt.Errorf("username: %w", err)
 			}
+			// A username change must not carry the stored password to the
+			// new user: the password was entered for the old credential.
+			// Clear it so the next connect does not send an old user's
+			// password under a new username. Compare trimmed forms, since
+			// the stored username is already trimmed by normalization. A
+			// new password in the same request still applies, since the
+			// password block runs after this one.
+			if strings.TrimSpace(user) != st.Username {
+				st.Password = ""
+			}
 			st.Username = user
 		}
 		// password is write-only: omitting or sending empty keeps the current value,

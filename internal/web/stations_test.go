@@ -264,6 +264,104 @@ func TestStationsMQTTBrokerChangeClearsPassword(t *testing.T) {
 	})
 }
 
+func TestStationsMQTTUsernameChangeClearsPassword(t *testing.T) {
+	server := testServerWithAuth(t, ServerConfig{})
+	pass := server.configService.GetWebPassword()
+
+	create := map[string]interface{}{
+		"name":       "MQTT",
+		"type":       config.StationTypeMQTT,
+		"enabled":    true,
+		"broker_url": "tcp://broker-a:1883",
+		"topic":      "weather/station",
+		"username":   "user",
+		"password":   "secret",
+	}
+	raw, _ := json.Marshal(create)
+	req := httptest.NewRequest(http.MethodPost, "/api/stations", bytes.NewReader(raw))
+	req.SetBasicAuth("admin", pass)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	server.GetMux().ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create status = %d body=%s", w.Code, w.Body.String())
+	}
+	var got map[string]interface{}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	id, _ := got["id"].(string)
+	if id == "" {
+		t.Fatal("missing id")
+	}
+	if got["password_set"] != true {
+		t.Fatalf("password_set = %v, want true", got["password_set"])
+	}
+
+	update := func(body map[string]interface{}) map[string]interface{} {
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPut, "/api/stations/"+id, bytes.NewReader(raw))
+		req.SetBasicAuth("admin", pass)
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		server.GetMux().ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("update status = %d body=%s", w.Code, w.Body.String())
+		}
+		var m map[string]interface{}
+		if err := json.Unmarshal(w.Body.Bytes(), &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	stored := func() config.Station {
+		st, err := server.configService.GetStation(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return *st
+	}
+
+	t.Run("same username keeps password", func(t *testing.T) {
+		m := update(map[string]interface{}{"topic": "weather/other"})
+		if m["password_set"] != true {
+			t.Fatalf("password_set = %v, want true", m["password_set"])
+		}
+		if stored().Password != "secret" {
+			t.Fatalf("password = %q, want secret", stored().Password)
+		}
+	})
+
+	t.Run("username change clears password", func(t *testing.T) {
+		m := update(map[string]interface{}{"username": "user2"})
+		if m["password_set"] != false {
+			t.Fatalf("password_set = %v, want false", m["password_set"])
+		}
+		if stored().Password != "" {
+			t.Fatalf("password = %q, want empty", stored().Password)
+		}
+		if stored().Username != "user2" {
+			t.Fatalf("username = %q", stored().Username)
+		}
+	})
+
+	t.Run("username change with new password keeps the new one", func(t *testing.T) {
+		m := update(map[string]interface{}{
+			"username": "user3",
+			"password": "newsecret",
+		})
+		if m["password_set"] != true {
+			t.Fatalf("password_set = %v, want true", m["password_set"])
+		}
+		if stored().Password != "newsecret" {
+			t.Fatalf("password = %q, want newsecret", stored().Password)
+		}
+		if stored().Username != "user3" {
+			t.Fatalf("username = %q, want user3", stored().Username)
+		}
+	})
+}
+
 func TestStationsCreateRejectsFastPoll(t *testing.T) {
 	server := testServerWithAuth(t, ServerConfig{})
 	pass := server.configService.GetWebPassword()

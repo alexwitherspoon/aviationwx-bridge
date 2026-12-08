@@ -330,6 +330,8 @@ func (m *Manager) syncTempestHub(wanted map[string]config.Station) {
 	sort.Slice(enabled, func(i, j int) bool { return enabled[i].id < enabled[j].id })
 
 	var routed []config.Station
+	serialOwner := make(map[string]string)
+	catchAllOwner := ""
 	addr := ""
 	if len(enabled) > 0 {
 		addr = enabled[0].st.ListenAddr
@@ -346,7 +348,45 @@ func (m *Manager) syncTempestHub(wanted map[string]config.Station) {
 			})
 			continue
 		}
+		// The hub routes each datagram to a single station (first match per
+		// serial, first empty-serial catch-all). Admitting a second station
+		// that claims the same serial or the catch-all would silently starve
+		// it, so mark it degraded the way the interceptor marks duplicate
+		// listen paths.
+		if prev, ok := serialOwner[st.SerialNumber]; ok {
+			m.log.Warn("tempest serial conflict; keeping first station",
+				"serial", st.SerialNumber, "keep", prev, "skip", st.ID)
+			m.setStatus(st.ID, func(s *StationStatus) {
+				s.Degraded = true
+				s.LANOK = false
+				s.LastPollError = fmt.Sprintf("serial %q already used by %s", st.SerialNumber, prev)
+			})
+			continue
+		}
+		if strings.TrimSpace(st.SerialNumber) == "" {
+			if catchAllOwner != "" {
+				m.log.Warn("tempest catch-all conflict; keeping first station",
+					"keep", catchAllOwner, "skip", st.ID)
+				m.setStatus(st.ID, func(s *StationStatus) {
+					s.Degraded = true
+					s.LANOK = false
+					s.LastPollError = fmt.Sprintf("catch-all filter already used by %s", catchAllOwner)
+				})
+				continue
+			}
+			catchAllOwner = st.ID
+		} else {
+			serialOwner[st.SerialNumber] = st.ID
+		}
 		routed = append(routed, st)
+		// Clear stale routing/bind errors once the station is routable again.
+		// LANOK stays false until the first device ingest (no poll loop).
+		m.setStatus(st.ID, func(s *StationStatus) {
+			if tempestRoutingError(s.LastPollError) {
+				s.Degraded = false
+				s.LastPollError = ""
+			}
+		})
 	}
 
 	m.mu.Lock()
@@ -397,6 +437,15 @@ func interceptorRoutingError(msg string) bool {
 	return strings.Contains(msg, "listen_addr") ||
 		strings.Contains(msg, "listen_path") ||
 		strings.Contains(msg, "interceptor listen failed")
+}
+
+func tempestRoutingError(msg string) bool {
+	if msg == "" {
+		return false
+	}
+	return strings.Contains(msg, "listen_addr") ||
+		strings.Contains(msg, "tempest listen failed") ||
+		strings.Contains(msg, "already used by")
 }
 
 // Stop halts all poll workers, the interceptor listener, and catch-up flush.

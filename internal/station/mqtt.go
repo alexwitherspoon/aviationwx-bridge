@@ -108,6 +108,13 @@ func mqttClientOptions(cfg config.Station) *paho.ClientOptions {
 	opts.SetAutoReconnect(true)
 	opts.SetConnectRetry(true)
 	opts.SetConnectRetryInterval(mqttConnectRetryInterval)
+	// Cap the incoming packet at the payload limit plus the largest non-payload
+	// overhead of a PUBLISH (a 2-byte topic length prefix, the topic, and a
+	// 2-byte packet id for QoS 1). The cap is the MQTT Remaining Length, so it
+	// must sit above mqttMaxPayloadBytes to admit a full-size publish; setting
+	// it stops a hostile broker from forcing paho to allocate a large buffer
+	// before buildMQTTObservation (which enforces mqttMaxPayloadBytes) runs.
+	opts.SetMaxIncomingPacketSize(uint32(mqttMaxPayloadBytes) + uint32(len(cfg.Topic)) + 4)
 	if cfg.Username != "" {
 		opts.SetUsername(cfg.Username)
 		opts.SetPassword(cfg.Password)
@@ -503,26 +510,35 @@ func (m *Manager) syncMQTTSources(wanted map[string]config.Station) {
 	}
 }
 
+// applyMQTTSourceStatus mutates a station's status for a connectivity event
+// from an MQTT source. Connection and subscription failures degrade the
+// station; a good event restores it, clearing only a connectivity
+// degradation. A payload error stays until the next good delivery, which
+// clears it.
+func applyMQTTSourceStatus(s *StationStatus, lanOK bool, msg string) {
+	s.LANOK = lanOK
+	if lanOK {
+		// Back online: clear only a connectivity degradation. A payload
+		// error stays until the next good delivery, which clears it.
+		if s.LastPollError == "" || strings.HasPrefix(s.LastPollError, "mqtt: ") {
+			s.LastPollError = ""
+			s.Degraded = false
+		}
+		return
+	}
+	s.Degraded = true
+	if msg != "" {
+		s.LastPollError = "mqtt: " + msg
+	}
+}
+
 // mqttSourceStatus returns the health callback for a station's subscription.
 // Connection and subscription failures degrade the station; delivery restores
 // it (via deliverMQTTObservation).
 func (m *Manager) mqttSourceStatus(st config.Station) func(lanOK bool, msg string) {
 	return func(lanOK bool, msg string) {
 		m.setStatus(st.ID, func(s *StationStatus) {
-			s.LANOK = lanOK
-			if lanOK {
-				// Back online: clear only a connectivity degradation. A payload
-				// error stays until the next good delivery, which clears it.
-				if s.LastPollError == "" || strings.HasPrefix(s.LastPollError, "mqtt: ") {
-					s.LastPollError = ""
-					s.Degraded = false
-				}
-				return
-			}
-			s.Degraded = true
-			if msg != "" {
-				s.LastPollError = "mqtt: " + msg
-			}
+			applyMQTTSourceStatus(s, lanOK, msg)
 		})
 	}
 }
@@ -532,17 +548,21 @@ func (m *Manager) mqttSourceStatus(st config.Station) func(lanOK bool, msg strin
 // been replaced or removed (syncMQTTSources starts the replacement before
 // stopping the old one), and a stale "degraded" event from the removed source
 // would land on the replacement's station with no delivery left to clear it.
-// The callback no-ops once the source is no longer the registered one.
+// The liveness check and the status mutation share one critical section: a
+// stale callback that passes the check and is then preempted while
+// syncMQTTSources installs a healthy replacement would otherwise clobber the
+// replacement's LANOK when the mutation re-locks. The callback no-ops once the
+// source is no longer the registered one.
 func (m *Manager) boundMQTTSourceStatus(st config.Station, src *MQTTSource) func(lanOK bool, msg string) {
-	base := m.mqttSourceStatus(st)
 	return func(lanOK bool, msg string) {
 		m.mu.Lock()
-		alive := m.mqttSources[st.ID] == src
-		m.mu.Unlock()
-		if !alive {
+		defer m.mu.Unlock()
+		if m.mqttSources[st.ID] != src {
 			return
 		}
-		base(lanOK, msg)
+		s := m.status[st.ID]
+		applyMQTTSourceStatus(&s, lanOK, msg)
+		m.status[st.ID] = s
 	}
 }
 

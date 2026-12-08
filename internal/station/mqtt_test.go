@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -92,6 +93,12 @@ func TestMQTTClientOptions(t *testing.T) {
 	}
 	if !opts.AutoReconnect {
 		t.Error("expected auto reconnect")
+	}
+	// The incoming packet cap is the payload limit plus the largest non-payload
+	// PUBLISH overhead (2-byte topic length prefix + topic + 2-byte packet id).
+	wantLimit := uint32(mqttMaxPayloadBytes) + uint32(len(cfg.Topic)) + 4
+	if got := opts.MaxIncomingPacketSize; got != wantLimit {
+		t.Errorf("max incoming packet size = %d, want %d", got, wantLimit)
 	}
 
 	opts = mqttClientOptions(config.Station{ID: "s2", BrokerURL: "tcp://b:1883", Topic: "t"})
@@ -477,6 +484,126 @@ func TestMQTTSupersededSourceStatusIsBound(t *testing.T) {
 	}
 	if s.LastPollError != "mqtt: broker connection lost" {
 		t.Fatalf("replacement's own callback set the wrong error: %q", s.LastPollError)
+	}
+}
+
+// TestBoundMQTTSourceStatusIsAtomic pins the liveness check and the status
+// mutation sharing one critical section in boundMQTTSourceStatus. A stale
+// callback (bound to a superseded source) must never clobber the replacement's
+// status. The two-lock pattern (check, unlock, then mutate) has a window where
+// a stale call that passed the check is preempted while the source is
+// superseded and then lands on the replacement. The fix makes the check and the
+// mutation one critical section.
+//
+// The window is a scheduling race, so the test hammers it: each cycle
+// registers a source, fires its bound callback from goroutines, supersedes it,
+// and asserts the replacement's status is still the healthy one the main loop
+// set, not a stale callback's degradation.
+func TestBoundMQTTSourceStatusIsAtomic(t *testing.T) {
+	svc, err := config.NewService(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := svc.AddStation(config.Station{
+		ID:        "st-mqtt",
+		Name:      "MQTT",
+		Type:      config.StationTypeMQTT,
+		Enabled:   true,
+		BrokerURL: "tcp://localhost:1883",
+		Topic:     "weather/t",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(ManagerConfig{ConfigService: svc, Poster: &fakePoster{configured: true}})
+	defer mgr.Stop()
+	mgr.SyncFromConfig()
+	if mgr.mqttSources[st.ID] == nil {
+		t.Fatal("no MQTT source registered after sync")
+	}
+	// The test drives the station's source slot with synthetic sources, so
+	// release the real one SyncFromConfig started to avoid a leaked connection.
+	mgr.mqttSources[st.ID].Stop()
+
+	statusOf := func() StationStatus {
+		for _, s := range mgr.StatusSnapshot() {
+			if s.ID == st.ID {
+				return s
+			}
+		}
+		t.Fatal("station status missing")
+		return StationStatus{}
+	}
+
+	const cycles = 100
+	for i := 0; i < cycles; i++ {
+		// Build the synthetic source through newMQTTSource so its done and
+		// workerDone channels exist; a zero value would panic in Stop.
+		src := newMQTTSource(context.Background(), st, nil, nil)
+		mgr.mu.Lock()
+		mgr.mqttSources[st.ID] = src
+		s := mgr.status[st.ID]
+		s.LANOK = true
+		s.Degraded = false
+		s.LastPollError = ""
+		mgr.status[st.ID] = s
+		mgr.mu.Unlock()
+
+		// Fire src's bound callback from two goroutines until stopped.
+		cb := mgr.boundMQTTSourceStatus(st, src)
+		ready := make(chan struct{}, 2)
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		for g := 0; g < 2; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ready <- struct{}{}
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+						cb(false, "stale broker connection lost")
+					}
+				}
+			}()
+		}
+		<-ready
+		<-ready
+
+		// Supersede while the stale callbacks are in flight, then restore a
+		// healthy status for the replacement.
+		replacement := newMQTTSource(context.Background(), st, nil, nil)
+		mgr.mu.Lock()
+		mgr.mqttSources[st.ID] = replacement
+		s = mgr.status[st.ID]
+		s.LANOK = true
+		s.Degraded = false
+		s.LastPollError = ""
+		mgr.status[st.ID] = s
+		mgr.mu.Unlock()
+
+		close(stop)
+		wg.Wait()
+		// Both fakes are idle now; stop them so their deliverLoop goroutines
+		// exit instead of leaking one per cycle.
+		src.Stop()
+		replacement.Stop()
+
+		// The replacement's status must be the healthy one the main loop set.
+		// A stale callback that clobbered it (the two-lock window) leaves it
+		// degraded.
+		got := statusOf()
+		if !got.LANOK {
+			t.Fatalf("cycle %d: stale callback clobbered the replacement's LANOK", i)
+		}
+		if got.Degraded {
+			t.Fatalf("cycle %d: stale callback degraded the replacement", i)
+		}
+		if got.LastPollError != "" {
+			t.Fatalf("cycle %d: stale callback set an error on the replacement: %q", i, got.LastPollError)
+		}
 	}
 }
 

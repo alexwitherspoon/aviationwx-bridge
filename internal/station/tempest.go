@@ -114,6 +114,12 @@ type TempestHub struct {
 	done       chan struct{}
 	workerStop chan struct{}
 	workerDone chan struct{}
+
+	// postCtx is canceled by stop() so an in-flight post aborts instead of
+	// holding teardown on the post timeout. Mirrors the interceptor hub.
+	postCtx    context.Context
+	postCancel context.CancelFunc
+	stopOnce   sync.Once
 }
 
 type tempestJob struct {
@@ -122,6 +128,11 @@ type tempestJob struct {
 }
 
 func newTempestHub(m *Manager) *TempestHub {
+	parent := context.Background()
+	if m != nil && m.runCtx != nil {
+		parent = m.runCtx
+	}
+	ctx, cancel := context.WithCancel(parent)
 	return &TempestHub{
 		mgr:        m,
 		bySerial:   make(map[string]config.Station),
@@ -131,6 +142,8 @@ func newTempestHub(m *Manager) *TempestHub {
 		done:       make(chan struct{}),
 		workerStop: make(chan struct{}),
 		workerDone: make(chan struct{}),
+		postCtx:    ctx,
+		postCancel: cancel,
 	}
 }
 
@@ -305,7 +318,7 @@ func (h *TempestHub) runWorker() {
 						return
 					default:
 					}
-					h.mgr.handleTempestObservation(job.st, job.obs)
+					h.mgr.handleTempestObservation(h.postCtx, job.st, job.obs)
 				}
 			}
 		}
@@ -320,19 +333,26 @@ func (h *TempestHub) dropPending() {
 }
 
 func (h *TempestHub) stop() {
-	close(h.done)
-	h.mu.Lock()
-	conn := h.conn
-	h.mu.Unlock()
-	if conn != nil {
-		_ = conn.Close()
-	}
-	close(h.workerStop)
-	<-h.workerDone
+	h.stopOnce.Do(func() {
+		// Cancel in-flight posts first so the worker is not stuck on the
+		// post timeout when we wait for it below.
+		if h.postCancel != nil {
+			h.postCancel()
+		}
+		close(h.done)
+		h.mu.Lock()
+		conn := h.conn
+		h.mu.Unlock()
+		if conn != nil {
+			_ = conn.Close()
+		}
+		close(h.workerStop)
+		<-h.workerDone
+	})
 }
 
 // handleTempestObservation records status and posts a received observation.
-func (m *Manager) handleTempestObservation(st config.Station, obs *Observation) {
+func (m *Manager) handleTempestObservation(parent context.Context, st config.Station, obs *Observation) {
 	now := time.Now().UTC()
 	entry := PayloadLogEntry{
 		At:         now,
@@ -354,7 +374,7 @@ func (m *Manager) handleTempestObservation(st config.Station, obs *Observation) 
 	})
 
 	if m.poster != nil && m.poster.APIConfigured() {
-		ctx, cancel := context.WithTimeout(context.Background(), weatherPostTimeout)
+		ctx, cancel := context.WithTimeout(parent, weatherPostTimeout)
 		postErr := m.postObservation(ctx, st, obs)
 		cancel()
 		posted := postErr == nil

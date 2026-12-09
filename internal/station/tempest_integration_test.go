@@ -430,3 +430,94 @@ func tempestPostEpoch(req bridgeapi.WeatherRequest) (int64, bool) {
 	}
 	return int64(f), true
 }
+
+// TestTempestHubStopAbortsInFlightPost: stop() must not hold teardown on the
+// post timeout while a post is in flight. stop's postCancel aborts the
+// in-flight post, so stop returns promptly and the aborted post never appends
+// to the poster.
+func TestTempestHubStopAbortsInFlightPost(t *testing.T) {
+	dir := t.TempDir()
+	svc, err := config.NewService(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	poster := &blockingPoster{configured: true, release: release, posts: make([]bridgeapi.WeatherRequest, 0)}
+	mgr := NewManager(ManagerConfig{ConfigService: svc, Poster: poster})
+	defer mgr.Stop()
+
+	// Catch-all station (no serial filter) receives every obs_st datagram.
+	if _, err := svc.AddStation(config.Station{
+		ID:         "station-tempest",
+		Name:       "Tempest",
+		Type:       config.StationTypeTempestUDP,
+		Enabled:    true,
+		ListenAddr: "127.0.0.1:0",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mgr.SyncFromConfig()
+
+	var hub *TempestHub
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mgr.mu.Lock()
+		hub = mgr.tempestHub
+		ready := hub != nil && hub.localAddr() != nil
+		mgr.mu.Unlock()
+		if ready {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if hub == nil || hub.localAddr() == nil {
+		t.Fatal("tempest hub not started")
+	}
+
+	datagram := []byte(`{"serial_number":"ST-A","type":"obs_st","hub_sn":"HB-00013030","obs":[[1000,0.18,0.22,0.27,144,6,1017.57,22.37,50.26,328,0.03,3,0.0,0,0,0,2.410,1]],"firmware_revision":129}`)
+
+	// The report enters the worker and blocks inside PostWeather (release
+	// stays unclosed), so the post is in flight when stop() runs.
+	hub.handleDatagram(datagram)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		poster.mu.Lock()
+		n := poster.entered
+		poster.mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	poster.mu.Lock()
+	nEntered := poster.entered
+	poster.mu.Unlock()
+	if nEntered < 1 {
+		t.Fatal("expected the report to reach PostWeather")
+	}
+
+	// stop() must abort the in-flight post and return promptly, not hold on
+	// the post timeout (weatherPostTimeout = 15s).
+	stopped := time.Now()
+	hub.stop()
+	if elapsed := time.Since(stopped); elapsed > 5*time.Second {
+		t.Fatalf("stop() took %v; expected it to abort the in-flight post promptly", elapsed)
+	}
+
+	// The aborted post returned without appending, so the poster saw no posts.
+	close(release)
+	poster.mu.Lock()
+	posts := append([]bridgeapi.WeatherRequest(nil), poster.posts...)
+	entered := poster.entered
+	poster.mu.Unlock()
+	if len(posts) != 0 {
+		for i, p := range posts {
+			e, _ := tempestPostEpoch(p)
+			t.Logf("post[%d] source=%s epoch=%d", i, p.SourceID, e)
+		}
+		t.Fatalf("expected no posts (in-flight post aborted), got %d", len(posts))
+	}
+	if entered < 1 {
+		t.Fatalf("expected the post to have entered PostWeather, entered=%d", entered)
+	}
+}

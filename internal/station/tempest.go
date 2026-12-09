@@ -104,8 +104,15 @@ type TempestHub struct {
 	bySerial map[string]config.Station
 	catchAll []config.Station
 
-	jobs       chan tempestJob
+	// Per-source pacing, mirroring the interceptor hub: at most one emit per
+	// GlobalMinPollInterval per station, one pending latest-wins job per
+	// station while a post is in flight, and a single worker that drains
+	// pending. UDP is lossy by nature, so a dropped datagram is not a fault.
+	lastEmit   map[string]time.Time
+	pending    map[string]tempestJob
+	wake       chan struct{}
 	done       chan struct{}
+	workerStop chan struct{}
 	workerDone chan struct{}
 }
 
@@ -118,8 +125,11 @@ func newTempestHub(m *Manager) *TempestHub {
 	return &TempestHub{
 		mgr:        m,
 		bySerial:   make(map[string]config.Station),
-		jobs:       make(chan tempestJob, 32),
+		lastEmit:   make(map[string]time.Time),
+		pending:    make(map[string]tempestJob),
+		wake:       make(chan struct{}, 1),
 		done:       make(chan struct{}),
+		workerStop: make(chan struct{}),
 		workerDone: make(chan struct{}),
 	}
 }
@@ -238,23 +248,75 @@ func (h *TempestHub) handleDatagram(b []byte) {
 		})
 		return
 	}
-	select {
-	case h.jobs <- tempestJob{st, obs}:
-	default:
-		// UDP is lossy by nature; dropping under backpressure is acceptable.
+	// ≤1 Hz per station: drop the datagram rather than enqueue.
+	now := time.Now().UTC()
+	h.mu.Lock()
+	last := h.lastEmit[st.ID]
+	if !last.IsZero() && now.Sub(last) < GlobalMinPollInterval {
+		h.mu.Unlock()
+		return
 	}
+	h.lastEmit[st.ID] = now
+	h.pending[st.ID] = tempestJob{st, obs}
+	h.mu.Unlock()
+	select {
+	case h.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (h *TempestHub) takePending() []tempestJob {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.pending) == 0 {
+		return nil
+	}
+	out := make([]tempestJob, 0, len(h.pending))
+	for id, job := range h.pending {
+		out = append(out, job)
+		delete(h.pending, id)
+	}
+	return out
 }
 
 func (h *TempestHub) runWorker() {
 	defer close(h.workerDone)
 	for {
 		select {
-		case <-h.done:
+		case <-h.workerStop:
+			h.dropPending()
 			return
-		case j := <-h.jobs:
-			h.mgr.handleTempestObservation(j.st, j.obs)
+		case <-h.wake:
+			for {
+				select {
+				case <-h.workerStop:
+					h.dropPending()
+					return
+				default:
+				}
+				jobs := h.takePending()
+				if len(jobs) == 0 {
+					break
+				}
+				for _, job := range jobs {
+					select {
+					case <-h.workerStop:
+						h.dropPending()
+						return
+					default:
+					}
+					h.mgr.handleTempestObservation(job.st, job.obs)
+				}
+			}
 		}
 	}
+}
+
+// dropPending clears queued jobs on shutdown.
+func (h *TempestHub) dropPending() {
+	h.mu.Lock()
+	h.pending = make(map[string]tempestJob)
+	h.mu.Unlock()
 }
 
 func (h *TempestHub) stop() {
@@ -265,6 +327,7 @@ func (h *TempestHub) stop() {
 	if conn != nil {
 		_ = conn.Close()
 	}
+	close(h.workerStop)
 	<-h.workerDone
 }
 

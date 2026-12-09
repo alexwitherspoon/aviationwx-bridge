@@ -2,11 +2,13 @@ package station
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/alexwitherspoon/aviationwx-bridge/internal/bridgeapi"
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/config"
 )
 
@@ -287,4 +289,144 @@ func TestTempestHubSkipsPartialDatagrams(t *testing.T) {
 		return
 	}
 	t.Fatal("station-tempest missing from status")
+}
+
+// TestTempestHubLatestWinsUnderSlowPost: live POSTs are paced at <=1 Hz per
+// station, and while a post is in flight the hub keeps one latest-wins
+// pending job per station. A report inside the window is dropped; reports
+// after the window coalesce into the single pending job, so a slow upstream
+// never queues a backlog of stale reports.
+func TestTempestHubLatestWinsUnderSlowPost(t *testing.T) {
+	dir := t.TempDir()
+	svc, err := config.NewService(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	poster := &blockingPoster{configured: true, release: release, posts: make([]bridgeapi.WeatherRequest, 0)}
+	mgr := NewManager(ManagerConfig{ConfigService: svc, Poster: poster})
+	defer mgr.Stop()
+
+	if _, err := svc.AddStation(config.Station{
+		ID:         "station-tempest",
+		Name:       "Tempest",
+		Type:       config.StationTypeTempestUDP,
+		Enabled:    true,
+		ListenAddr: "127.0.0.1:0",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mgr.SyncFromConfig()
+
+	var hub *TempestHub
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mgr.mu.Lock()
+		hub = mgr.tempestHub
+		ready := hub != nil && hub.localAddr() != nil
+		mgr.mu.Unlock()
+		if ready {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if hub == nil || hub.localAddr() == nil {
+		t.Fatal("tempest hub not started")
+	}
+
+	conn, err := net.DialUDP("udp", nil, hub.localAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	send := func(epoch int64) {
+		t.Helper()
+		dg := fmt.Sprintf(`{"serial_number":"ST-00000512","type":"obs_st","hub_sn":"HB-00013030","obs":[[%d,0.18,0.22,0.27,144,6,1017.57,22.37,50.26,328,0.03,3,0.0,0,0,0,2.410,1]],"firmware_revision":129}`, epoch)
+		if _, err := conn.Write([]byte(dg)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// First report enters the worker and blocks inside PostWeather.
+	send(1000)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		poster.mu.Lock()
+		n := poster.entered
+		poster.mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	poster.mu.Lock()
+	nEntered := poster.entered
+	poster.mu.Unlock()
+	if nEntered < 1 {
+		t.Fatal("expected the first report to reach PostWeather")
+	}
+
+	// Still inside the 1 Hz window: dropped, not enqueued.
+	send(2000)
+
+	// After the window, pending is latest-wins while the first post is blocked.
+	time.Sleep(GlobalMinPollInterval + 50*time.Millisecond)
+	send(3000)
+	time.Sleep(GlobalMinPollInterval + 50*time.Millisecond)
+	send(4000)
+
+	close(release)
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		poster.mu.Lock()
+		n := len(poster.posts)
+		poster.mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	poster.mu.Lock()
+	defer poster.mu.Unlock()
+	if len(poster.posts) < 2 {
+		t.Fatalf("expected at least 2 posts (in-flight + latest), got %d", len(poster.posts))
+	}
+	if len(poster.posts) > 3 {
+		t.Fatalf("expected latest-wins to bound posts, got %d", len(poster.posts))
+	}
+	first, ok := tempestPostEpoch(poster.posts[0])
+	if !ok || first != 1000 {
+		t.Fatalf("first post should be the in-flight report (epoch 1000), got %d", first)
+	}
+	last, ok := tempestPostEpoch(poster.posts[len(poster.posts)-1])
+	if !ok {
+		t.Fatalf("last post has no obs epoch: %#v", poster.posts[len(poster.posts)-1].ProviderMeta)
+	}
+	if last != 4000 {
+		t.Fatalf("last post should be the latest pending report (epoch 4000), got %d", last)
+	}
+}
+
+// tempestPostEpoch returns the observation epoch (obs[0][0]) of a posted
+// tempest report.
+func tempestPostEpoch(req bridgeapi.WeatherRequest) (int64, bool) {
+	raw, ok := req.ProviderMeta["raw"].(map[string]json.RawMessage)
+	if !ok {
+		return 0, false
+	}
+	var obs []interface{}
+	if err := json.Unmarshal(raw["obs"], &obs); err != nil || len(obs) == 0 {
+		return 0, false
+	}
+	row, ok := obs[0].([]interface{})
+	if !ok || len(row) == 0 {
+		return 0, false
+	}
+	f, ok := row[0].(float64)
+	if !ok {
+		return 0, false
+	}
+	return int64(f), true
 }

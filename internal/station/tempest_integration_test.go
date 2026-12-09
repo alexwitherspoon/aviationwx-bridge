@@ -1,6 +1,7 @@
 package station
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -711,5 +712,69 @@ func TestTempestHubStopAbortsInFlightPost(t *testing.T) {
 	}
 	if entered < 1 {
 		t.Fatalf("expected the post to have entered PostWeather, entered=%d", entered)
+	}
+}
+
+// TestTempestListenEmptyIDUsesPreview covers the station test path (TestTempestListen),
+// which is called with a station that has not been persisted yet, so its ID is empty.
+// It must not fail validation and must capture under the "preview" ID, mirroring
+// PreviewInterceptorRequest.
+func TestTempestListenEmptyIDUsesPreview(t *testing.T) {
+	mgr := NewManager(ManagerConfig{})
+	defer mgr.Stop()
+
+	// Grab a free port so the test does not depend on a hardcoded one.
+	probe, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := probe.LocalAddr().(*net.UDPAddr).Port
+	probe.Close()
+
+	st := config.Station{
+		ID:         "",
+		Name:       "Tempest",
+		Type:       config.StationTypeTempestUDP,
+		ListenAddr: fmt.Sprintf("127.0.0.1:%d", port),
+	}
+
+	// Send an obs_st datagram in a loop until the test listener binds. UDP writes
+	// to an unbound port are dropped, so the first datagram that lands is the one
+	// the capture loop sees.
+	stopSend := make(chan struct{})
+	go func() {
+		addr, err := net.ResolveUDPAddr("udp", st.ListenAddr)
+		if err != nil {
+			return
+		}
+		conn, err := net.DialUDP("udp", nil, addr)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		payload := []byte(`{"serial_number":"ST-00000512","type":"obs_st","hub_sn":"HB-00013030","obs":[[1588948614,0.18,0.22,0.27,144,6,1017.57,22.37,50.26,328,0.03,3,0.0,0,0,0,2.410,1]],"firmware_revision":129}`)
+		for {
+			select {
+			case <-stopSend:
+				return
+			default:
+			}
+			_, _ = conn.Write(payload)
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	obs, err := mgr.TestTempestListen(ctx, st)
+	close(stopSend)
+	if err != nil {
+		t.Fatalf("TestTempestListen with empty ID: %v", err)
+	}
+	if obs.SourceID != "preview" {
+		t.Errorf("source_id = %q, want preview", obs.SourceID)
+	}
+	if obs.ObservedAt.Unix() != 1588948614 {
+		t.Errorf("observed_at epoch = %d, want 1588948614", obs.ObservedAt.Unix())
 	}
 }

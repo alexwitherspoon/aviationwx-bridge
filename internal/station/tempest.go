@@ -483,6 +483,9 @@ func (m *Manager) TestTempestListen(ctx context.Context, st config.Station) (*Ob
 	if st.Type != config.StationTypeTempestUDP {
 		return nil, fmt.Errorf("station type is not tempest_udp")
 	}
+	if strings.TrimSpace(st.ID) == "" {
+		st.ID = "preview"
+	}
 	if err := config.ValidateStation(st); err != nil {
 		return nil, err
 	}

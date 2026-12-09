@@ -527,7 +527,7 @@ func TestTempestHubRebuildCarriesPendingAndDropsDerouted(t *testing.T) {
 
 	// After the 1 Hz window, A's newer report and B's report go to pending
 	// while A's first post is still blocked.
-	time.Sleep(GlobalMinPollInterval + 50 * time.Millisecond)
+	time.Sleep(GlobalMinPollInterval + 50*time.Millisecond)
 	hub.handleDatagram(datagram("ST-A", base-20))
 	hub.handleDatagram(datagram("ST-B", base-10))
 

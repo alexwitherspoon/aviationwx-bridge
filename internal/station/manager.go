@@ -180,6 +180,14 @@ func (m *Manager) SyncFromConfig() {
 	}
 	m.mu.Unlock()
 
+	// Hub syncs run before the postMu section: a rebuild stops the old hub,
+	// and its in-flight post holds postMu for up to the post timeout. Running
+	// the ring prune first would make the rebuild wait on that post, while the
+	// ring prune only touches per-source ring state that the rebuild does not
+	// need. The two sections use independent locks, so the order is free.
+	m.syncInterceptorHub(wanted)
+	m.syncTempestHub(wanted)
+
 	m.postMu.Lock()
 	keep := make(map[string]struct{}, len(wanted))
 	for id := range wanted {
@@ -192,9 +200,6 @@ func (m *Manager) SyncFromConfig() {
 		}
 	}
 	m.postMu.Unlock()
-
-	m.syncInterceptorHub(wanted)
-	m.syncTempestHub(wanted)
 }
 
 // syncInterceptorHub rebuilds the shared interceptor listener (own locking).
@@ -407,12 +412,20 @@ func (m *Manager) syncTempestHub(wanted map[string]config.Station) {
 	}
 	m.tempestHub = nil
 	m.mu.Unlock()
+
+	var pending []tempestJob
+	var lastEmit map[string]time.Time
 	if old != nil {
+		pending = old.takePending()
+		lastEmit = old.snapshotLastEmit()
 		old.stop()
 	}
 
 	hub := newTempestHub(m)
 	hub.setRoutes(routed)
+	if lastEmit != nil {
+		hub.restoreLastEmit(lastEmit)
+	}
 	if err := hub.start(addr); err != nil {
 		m.log.Warn("tempest listen failed", "addr", addr, "error", err)
 		for _, st := range routed {
@@ -423,6 +436,17 @@ func (m *Manager) syncTempestHub(wanted map[string]config.Station) {
 			})
 		}
 		return
+	}
+	// Re-deliver pending jobs, but only for stations still routed by this sync:
+	// a job whose station was de-routed must not post with the old config.
+	routedIDs := make(map[string]struct{}, len(routed))
+	for _, st := range routed {
+		routedIDs[st.ID] = struct{}{}
+	}
+	for _, job := range pending {
+		if _, ok := routedIDs[job.st.ID]; ok {
+			hub.enqueue(job.st, job.obs)
+		}
 	}
 	m.mu.Lock()
 	m.tempestHub = hub

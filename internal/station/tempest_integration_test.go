@@ -431,6 +431,198 @@ func tempestPostEpoch(req bridgeapi.WeatherRequest) (int64, bool) {
 	return int64(f), true
 }
 
+// TestTempestHubRebuildCarriesPendingAndDropsDerouted: a listen_addr change
+// that moves the active bind forces a hub rebuild. Pending jobs are carried
+// across to the new hub and re-delivered, but only for stations still routed
+// by the same sync. A station de-routed by the mismatch must not post a stale
+// job. The in-flight report on the old hub is aborted by the rebuild's
+// postCancel, so it never posts; only the carried pending posts.
+func TestTempestHubRebuildCarriesPendingAndDropsDerouted(t *testing.T) {
+	dir := t.TempDir()
+	svc, err := config.NewService(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	poster := &blockingPoster{configured: true, release: release, posts: make([]bridgeapi.WeatherRequest, 0)}
+	mgr := NewManager(ManagerConfig{ConfigService: svc, Poster: poster})
+	defer mgr.Stop()
+
+	ln1, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr1 := ln1.LocalAddr().String()
+	_ = ln1.Close()
+
+	// Two stations on the same addr with distinct serials so both route on the
+	// first sync (two empty catch-alls would trip the catch-all conflict).
+	if _, err := svc.AddStation(config.Station{
+		ID:           "station-a",
+		Name:         "A",
+		Type:         config.StationTypeTempestUDP,
+		Enabled:      true,
+		ListenAddr:   addr1,
+		SerialNumber: "ST-A",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AddStation(config.Station{
+		ID:           "station-b",
+		Name:         "B",
+		Type:         config.StationTypeTempestUDP,
+		Enabled:      true,
+		ListenAddr:   addr1,
+		SerialNumber: "ST-B",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mgr.SyncFromConfig()
+
+	var hub *TempestHub
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mgr.mu.Lock()
+		hub = mgr.tempestHub
+		ready := hub != nil && hub.localAddr() != nil
+		mgr.mu.Unlock()
+		if ready {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if hub == nil || hub.localAddr() == nil {
+		t.Fatal("tempest hub not started")
+	}
+
+	datagram := func(serial string, epoch int64) []byte {
+		return []byte(fmt.Sprintf(`{"serial_number":"%s","type":"obs_st","hub_sn":"HB-00013030","obs":[[%d,0.18,0.22,0.27,144,6,1017.57,22.37,50.26,328,0.03,3,0.0,0,0,0,2.410,1]],"firmware_revision":129}`, serial, epoch))
+	}
+
+	// Recent epochs keep a timed-out post inside the ring's 10-min retain
+	// window, so catch-up can re-post it if the postMu race delays the
+	// rebuild past the 15s post timeout.
+	base := time.Now().Unix()
+
+	// A's first report enters the worker and blocks inside PostWeather.
+	// release stays unclosed through the rebuild: the rebuild's postCancel
+	// aborts the in-flight post, so it never appends to poster.posts.
+	hub.handleDatagram(datagram("ST-A", base-30))
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		poster.mu.Lock()
+		n := poster.entered
+		poster.mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	poster.mu.Lock()
+	nEntered := poster.entered
+	poster.mu.Unlock()
+	if nEntered < 1 {
+		t.Fatal("expected A's first report to reach PostWeather")
+	}
+
+	// After the 1 Hz window, A's newer report and B's report go to pending
+	// while A's first post is still blocked.
+	time.Sleep(GlobalMinPollInterval + 50 * time.Millisecond)
+	hub.handleDatagram(datagram("ST-A", base-20))
+	hub.handleDatagram(datagram("ST-B", base-10))
+
+	// Move A's listen addr to a fresh port. A sorts first, so the active bind
+	// becomes addr2 and B is de-routed by the mismatch; the addr change forces
+	// a rebuild.
+	ln2, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr2 := ln2.LocalAddr().String()
+	_ = ln2.Close()
+
+	if err := svc.UpdateStation("station-a", func(s *config.Station) error {
+		s.ListenAddr = addr2
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The rebuild's postCancel aborts A's in-flight post, so old.stop()
+	// returns promptly without release closing.
+	mgr.SyncFromConfig()
+
+	// Let the carried pending post complete; the aborted A:base-30 already
+	// returned, so this only unblocks the new hub's A:base-20.
+	close(release)
+
+	// A:base-20 is posted by the new hub's worker after the rebuild.
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		poster.mu.Lock()
+		has := false
+		for _, p := range poster.posts {
+			if e, ok := tempestPostEpoch(p); ok && e == base-20 {
+				has = true
+				break
+			}
+		}
+		poster.mu.Unlock()
+		if has {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	poster.mu.Lock()
+	posts := append([]bridgeapi.WeatherRequest(nil), poster.posts...)
+	poster.mu.Unlock()
+
+	// Exactly one post: the carried pending (A:base-20). The aborted
+	// A:base-30 and the de-routed B:base-10 must not post.
+	if len(posts) != 1 {
+		for i, p := range posts {
+			e, _ := tempestPostEpoch(p)
+			t.Logf("post[%d] source=%s epoch=%d", i, p.SourceID, e)
+		}
+		t.Fatalf("expected exactly 1 post (A:base-20 carried), got %d", len(posts))
+	}
+	only, ok := tempestPostEpoch(posts[0])
+	if !ok || only != base-20 {
+		t.Fatalf("post should be the carried pending (epoch base-20), got %d", only)
+	}
+	if posts[0].SourceID != "station-a" {
+		t.Fatalf("expected the post to be station-a, got source_id %s", posts[0].SourceID)
+	}
+
+	statusFor := func(id string) *StationStatus {
+		snaps := mgr.StatusSnapshot()
+		for i := range snaps {
+			if snaps[i].ID == id {
+				return &snaps[i]
+			}
+		}
+		return nil
+	}
+	b := statusFor("station-b")
+	if b == nil {
+		t.Fatal("no status for station-b")
+	}
+	if !b.Degraded {
+		t.Error("station-b should be degraded after de-route")
+	}
+	if !strings.Contains(b.LastPollError, "listen_addr") {
+		t.Errorf("station-b LastPollError should mention listen_addr, got %q", b.LastPollError)
+	}
+	a := statusFor("station-a")
+	if a == nil {
+		t.Fatal("no status for station-a")
+	}
+	if a.Degraded {
+		t.Errorf("station-a should not be degraded, got LastPollError %q", a.LastPollError)
+	}
+}
+
 // TestTempestHubStopAbortsInFlightPost: stop() must not hold teardown on the
 // post timeout while a post is in flight. stop's postCancel aborts the
 // in-flight post, so stop returns promptly and the aborted post never appends

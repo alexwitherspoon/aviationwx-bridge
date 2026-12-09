@@ -147,13 +147,17 @@ func newTempestHub(m *Manager) *TempestHub {
 	}
 }
 
-// setRoutes rebuilds the serial routing table.
+// setRoutes rebuilds the serial routing table and drops any pacing state for
+// stations that are no longer routed, so a de-routed station's pending job
+// and last-emit stamp cannot survive into the next sync.
 func (h *TempestHub) setRoutes(stations []config.Station) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.bySerial = make(map[string]config.Station)
 	h.catchAll = h.catchAll[:0]
+	keep := make(map[string]struct{}, len(stations))
 	for _, st := range stations {
+		keep[st.ID] = struct{}{}
 		if strings.TrimSpace(st.SerialNumber) == "" {
 			h.catchAll = append(h.catchAll, st)
 			continue
@@ -161,6 +165,43 @@ func (h *TempestHub) setRoutes(stations []config.Station) {
 		if _, exists := h.bySerial[st.SerialNumber]; !exists {
 			h.bySerial[st.SerialNumber] = st
 		}
+	}
+	for id := range h.lastEmit {
+		if _, ok := keep[id]; !ok {
+			delete(h.lastEmit, id)
+		}
+	}
+	for id := range h.pending {
+		if _, ok := keep[id]; !ok {
+			delete(h.pending, id)
+		}
+	}
+}
+
+// snapshotLastEmit returns a copy of the per-station last-emit stamps so a
+// rebuild can carry the pacing state across to the new hub.
+func (h *TempestHub) snapshotLastEmit() map[string]time.Time {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.lastEmit) == 0 {
+		return nil
+	}
+	out := make(map[string]time.Time, len(h.lastEmit))
+	for id, t := range h.lastEmit {
+		out[id] = t
+	}
+	return out
+}
+
+// restoreLastEmit installs carried-over last-emit stamps on a fresh hub.
+func (h *TempestHub) restoreLastEmit(last map[string]time.Time) {
+	if len(last) == 0 {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for id, t := range last {
+		h.lastEmit[id] = t
 	}
 }
 
@@ -270,6 +311,18 @@ func (h *TempestHub) handleDatagram(b []byte) {
 		return
 	}
 	h.lastEmit[st.ID] = now
+	h.pending[st.ID] = tempestJob{st, obs}
+	h.mu.Unlock()
+	select {
+	case h.wake <- struct{}{}:
+	default:
+	}
+}
+
+// enqueue queues a latest-wins job for a station and wakes the delivery
+// worker. The manager uses it to re-deliver pending jobs across a rebuild.
+func (h *TempestHub) enqueue(st config.Station, obs *Observation) {
+	h.mu.Lock()
 	h.pending[st.ID] = tempestJob{st, obs}
 	h.mu.Unlock()
 	select {

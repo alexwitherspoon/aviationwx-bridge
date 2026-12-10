@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -144,6 +145,75 @@ func TestWeatherLinkIPPoll(t *testing.T) {
 	}
 	if obs.ProviderMeta["raw"] == nil {
 		t.Error("expected raw loop packet")
+	}
+}
+
+func TestWeatherLinkIPPollRetriesDroppedWake(t *testing.T) {
+	// F6 regression: a console waking from sleep can miss the first wake byte
+	// (the serial handler is not yet armed), so the first '\n' gets no ack.
+	// The wake must retry, not fail the poll. This mock swallows the first
+	// newline, then acks the second, then serves GETTIME and LOOP.
+	timeBytes := []byte{30, 15, 14, 25, 11, 125} // 2025-11-25 14:15:30
+	loopData := make([]byte, 97)
+	copy(loopData, "LOO")
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var wakeBytes atomic.Int32
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		// Wake: swallow the first '\n' (no ack), ack the second.
+		buf := make([]byte, 1)
+		for {
+			if _, err := io.ReadFull(conn, buf); err != nil {
+				return
+			}
+			wakeBytes.Add(1)
+			if wakeBytes.Load() >= 2 {
+				_, _ = conn.Write([]byte("\n\r"))
+				break
+			}
+		}
+
+		// GETTIME: read "GETTIME\n", write ACK, then 8 bytes (6 time + 2 CRC).
+		cmd := make([]byte, 8)
+		if _, err := io.ReadFull(conn, cmd); err != nil {
+			return
+		}
+		_, _ = conn.Write([]byte{weatherLinkIPACK})
+		timeCRC := vantageCRC16(timeBytes)
+		_, _ = conn.Write(append(append([]byte{}, timeBytes...), byte(timeCRC>>8), byte(timeCRC)))
+
+		// LOOP 1: read "LOOP 1\n", write ACK, then 99 bytes (97 data + 2 CRC).
+		loopCmd := make([]byte, 7)
+		if _, err := io.ReadFull(conn, loopCmd); err != nil {
+			return
+		}
+		_, _ = conn.Write([]byte{weatherLinkIPACK})
+		loopCRC := vantageCRC16(loopData)
+		_, _ = conn.Write(append(append([]byte{}, loopData...), byte(loopCRC>>8), byte(loopCRC)))
+	}()
+
+	st := config.Station{ID: "station-wlip", Type: config.StationTypeWeatherLinkIP, Host: ln.Addr().String()}
+	obs, err := NewWeatherLinkIP().Poll(context.Background(), st)
+	if err != nil {
+		t.Fatalf("Poll should succeed after retrying a dropped wake byte: %v", err)
+	}
+	if got := wakeBytes.Load(); got < 2 {
+		t.Fatalf("expected the console to receive at least 2 wake bytes, got %d", got)
+	}
+	if !obs.ObservedAt.Equal(time.Date(2025, 11, 25, 14, 15, 30, 0, time.UTC)) {
+		t.Errorf("observed_at = %v", obs.ObservedAt)
 	}
 }
 

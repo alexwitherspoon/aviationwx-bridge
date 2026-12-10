@@ -13,11 +13,13 @@ import (
 )
 
 const (
-	weatherLinkIPDefaultPort = 22222
-	weatherLinkIPAPIMeta     = "vantage_serial_v1"
-	weatherLinkIPLoopSize    = 99
-	weatherLinkIPTimeSize    = 8
-	weatherLinkIPACK         = 0x06
+	weatherLinkIPDefaultPort  = 22222
+	weatherLinkIPAPIMeta      = "vantage_serial_v1"
+	weatherLinkIPLoopSize     = 99
+	weatherLinkIPTimeSize     = 8
+	weatherLinkIPACK          = 0x06
+	weatherLinkIPWakeAttempts = 3
+	weatherLinkIPWakeDelay    = 1200 * time.Millisecond
 )
 
 // vantageCRCTable is the Davis CRC-CCITT (poly 0x1021) lookup table.
@@ -82,8 +84,13 @@ func (w *WeatherLinkIP) Poll(ctx context.Context, cfg config.Station) (*Observat
 		_ = conn.SetDeadline(deadline)
 	}
 
-	if err := weatherLinkIPWake(conn); err != nil {
+	if err := weatherLinkIPWake(ctx, conn); err != nil {
 		return nil, err
+	}
+	// The wake leaves a short per-attempt read deadline; restore the full poll
+	// deadline before the GETTIME and LOOP reads.
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
 	}
 	consoleTime, err := weatherLinkIPGetTime(conn)
 	if err != nil {
@@ -125,16 +132,48 @@ func weatherLinkIPAddr(host string) (string, error) {
 }
 
 // weatherLinkIPWake sends the wake byte and waits for the \n\r acknowledgement.
-func weatherLinkIPWake(conn net.Conn) error {
+//
+// A console that has just woken from sleep can miss the first wake byte: the
+// serial handler is not yet armed, so the byte is dropped and no ack comes.
+// A console can also drop the second byte while it finishes coming up, so we
+// retry a bounded number of times. Each attempt reads for at most
+// weatherLinkIPWakeDelay, and we pause weatherLinkIPWakeDelay between attempts,
+// so the worst case (3 attempts, no ack) is ~6s, comfortably inside the 10s
+// poll deadline the manager sets. The per-attempt read deadline is what makes
+// a dropped byte fail fast; without it the first attempt would block on the
+// shared conn deadline. Callers restore the full poll deadline after a
+// successful wake.
+func weatherLinkIPWake(ctx context.Context, conn net.Conn) error {
+	var lastErr error
+	for attempt := 1; attempt <= weatherLinkIPWakeAttempts; attempt++ {
+		if attempt > 1 {
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("weatherlink_ip wake: %w", ctx.Err())
+			case <-time.After(weatherLinkIPWakeDelay):
+			}
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(weatherLinkIPWakeDelay))
+		if err := weatherLinkIPWakeOnce(conn); err != nil {
+			lastErr = err
+			continue
+		}
+		return nil
+	}
+	return fmt.Errorf("weatherlink_ip wake after %d attempts: %w", weatherLinkIPWakeAttempts, lastErr)
+}
+
+// weatherLinkIPWakeOnce performs a single wake: send the byte, wait for the ack.
+func weatherLinkIPWakeOnce(conn net.Conn) error {
 	if _, err := conn.Write([]byte("\n")); err != nil {
-		return fmt.Errorf("weatherlink_ip wake write: %w", err)
+		return fmt.Errorf("wake write: %w", err)
 	}
 	buf := make([]byte, 2)
 	if _, err := io.ReadFull(conn, buf); err != nil {
-		return fmt.Errorf("weatherlink_ip wake read: %w", err)
+		return fmt.Errorf("wake read: %w", err)
 	}
 	if buf[0] != '\n' || buf[1] != '\r' {
-		return fmt.Errorf("weatherlink_ip wake ack %q", buf)
+		return fmt.Errorf("wake ack %q", buf)
 	}
 	return nil
 }

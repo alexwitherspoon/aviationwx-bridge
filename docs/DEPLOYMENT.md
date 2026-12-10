@@ -55,6 +55,10 @@ The supervised install needs a Linux host with Docker and systemd (Raspberry Pi 
 
 AviationWX.org Bridge is a **local LAN utility**: the web console and health endpoints are for trusted local operators and on-device scripts, not for the public internet. **Do not** expose port `1229` to the WAN (avoid router port forwarding and public binding). Use normal firewall or router rules so only your intended LAN (or VPN) can reach the device, consistent with any other admin UI on a small embedded host.
 
+Weather station ingest is the same trust boundary. Keep the ingest-only ports LAN-only: the Tempest UDP listener (default `0.0.0.0:50222`) and the HTTP interceptor listener (default `0.0.0.0:8090`) accept unauthenticated traffic by design, so anyone who can reach them can inject observations that get uploaded as the site's weather. MQTT brokers, Davis consoles, and WeatherLinkIP loggers are reached over the LAN from the bridge (outbound), so keep those devices and broker on the trusted network too. See [CONFIG_SCHEMA.md](CONFIG_SCHEMA.md) for per-station listen addresses and transport options.
+
+The shipped container deployments run in **host network mode** for one reason: the Tempest hub announces itself with UDP broadcasts to `255.255.255.255:50222`, and a Docker bridge with published ports forwards neither LAN broadcasts nor the interceptor's TCP `8090` traffic into the container. Host networking lets the container bind those listeners on the host's own interfaces, so it actually receives station data. This does not change the trust boundary above, but it does move enforcement onto you: with the listeners bound directly on the host's interfaces, Docker's published-port isolation no longer sits in front of them, so your firewall or router must keep UDP `50222` and TCP `8090` reachable only from the trusted LAN (or VPN), not the WAN. The ingest listeners are still LAN-only and unauthenticated by design; host networking does not expose them to the WAN on its own, but it also does not block them. This networking change applies to **new installs**; an existing install that wants Tempest or interceptor ingest should re-run the installer to pick up the host-networking start script (there is no in-place migration).
+
 ### Automatic Updates
 
 The supervisor checks for updates **on every boot** (`aviationwx-boot-update.service`) and **once per day** (`aviationwx-daily-update.timer`: midnight local time, with up to 30 minutes jitter).
@@ -121,7 +125,7 @@ docker pull ghcr.io/alexwitherspoon/aviationwx-org-bridge:latest
 docker run -d \
   --name aviationwx-org-bridge \
   --restart=unless-stopped \
-  -p 1229:1229 \
+  --network host \
   -v /opt/aviationwx/data:/data \
   --tmpfs /dev/shm:size=200m \
   ghcr.io/alexwitherspoon/aviationwx-org-bridge:latest
@@ -135,8 +139,7 @@ services:
     image: ghcr.io/alexwitherspoon/aviationwx-org-bridge:latest
     container_name: aviationwx-org-bridge
     restart: unless-stopped
-    ports:
-      - "1229:1229"
+    network_mode: host
     volumes:
       - ./data:/data
     tmpfs:
@@ -388,7 +391,7 @@ docker rm aviationwx-org-bridge
 docker run -d \
   --name aviationwx-org-bridge \
   --restart=unless-stopped \
-  -p 1229:1229 \
+  --network host \
   -v /data/aviationwx:/data \
   --tmpfs /dev/shm:size=300m \
   ghcr.io/alexwitherspoon/aviationwx-org-bridge:latest

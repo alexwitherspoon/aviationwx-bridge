@@ -50,6 +50,16 @@ type Manager struct {
 
 	hub *interceptorHub // nil when no interceptor stations
 
+	tempestHub *TempestHub // nil when no tempest stations
+
+	// rebuildMu serializes hub teardown and republish across concurrent
+	// SyncFromConfig callbacks. m.mu only brackets the pointer swap; the
+	// stop/start/publish window it does not cover would otherwise let a
+	// second sync stop or overwrite a hub the first sync just published.
+	// Never held while calling a hub stop or start, so it cannot deadlock
+	// with them.
+	rebuildMu sync.Mutex
+
 	// recentPayloads is an in-memory newest-first log for console (no disk).
 	recentMu       sync.Mutex
 	recentPayloads []PayloadLogEntry
@@ -73,6 +83,14 @@ const (
 	// samples are not skipped an extra second when the ticker phase lands just
 	// before the pace window.
 	catchupTickInterval = 200 * time.Millisecond
+
+	// tempestSilenceGrace is how long a routed Tempest station may go without
+	// any UDP datagram before the watchdog marks it degraded. The console
+	// broadcasts obs_st once per minute by default, and pre-175-firmware
+	// power-save mode stretches that toward ~5 minutes, so the grace must
+	// cover ~5 minutes of worst-case silence without degrading a healthy
+	// station.
+	tempestSilenceGrace = 8 * time.Minute
 )
 
 // ManagerConfig wires a Manager.
@@ -178,6 +196,14 @@ func (m *Manager) SyncFromConfig() {
 	}
 	m.mu.Unlock()
 
+	// Hub syncs run before the postMu section: a rebuild stops the old hub,
+	// and its in-flight post holds postMu for up to the post timeout. Running
+	// the ring prune first would make the rebuild wait on that post, while the
+	// ring prune only touches per-source ring state that the rebuild does not
+	// need. The two sections use independent locks, so the order is free.
+	m.syncInterceptorHub(wanted)
+	m.syncTempestHub(wanted)
+
 	m.postMu.Lock()
 	keep := make(map[string]struct{}, len(wanted))
 	for id := range wanted {
@@ -190,8 +216,6 @@ func (m *Manager) SyncFromConfig() {
 		}
 	}
 	m.postMu.Unlock()
-
-	m.syncInterceptorHub(wanted)
 }
 
 // syncInterceptorHub rebuilds the shared interceptor listener (own locking).
@@ -253,6 +277,13 @@ func (m *Manager) syncInterceptorHub(wanted map[string]config.Station) {
 		})
 	}
 
+	// Hold the rebuild lock across the stop/start/publish window below.
+	// config.Service fires SyncFromConfig callbacks concurrently, and m.mu
+	// only brackets the pointer swap; without this, two overlapping syncs
+	// can stop or republish the same hub.
+	m.rebuildMu.Lock()
+	defer m.rebuildMu.Unlock()
+
 	m.mu.Lock()
 	old := m.hub
 	if len(routes) == 0 {
@@ -307,6 +338,152 @@ func (m *Manager) syncInterceptorHub(wanted map[string]config.Station) {
 	m.log.Info("interceptor listen started", "addr", addr, "routes", len(routes))
 }
 
+// syncTempestHub rebuilds the shared Tempest UDP listener. Enabled stations
+// must share one listen_addr (active bind is the lexicographically smallest
+// station id); mismatched stations are not routed, so devices are never pointed
+// at a dead bind.
+func (m *Manager) syncTempestHub(wanted map[string]config.Station) {
+	type candidate struct {
+		id string
+		st config.Station
+	}
+	var enabled []candidate
+	for id, st := range wanted {
+		if !st.Enabled || st.Type != config.StationTypeTempestUDP {
+			continue
+		}
+		config.NormalizeStationDefaults(&st)
+		enabled = append(enabled, candidate{id: id, st: st})
+	}
+	sort.Slice(enabled, func(i, j int) bool { return enabled[i].id < enabled[j].id })
+
+	var routed []config.Station
+	serialOwner := make(map[string]string)
+	catchAllOwner := ""
+	addr := ""
+	if len(enabled) > 0 {
+		addr = enabled[0].st.ListenAddr
+	}
+	for _, c := range enabled {
+		st := c.st
+		if st.ListenAddr != addr {
+			m.log.Warn("tempest listen_addr mismatch; station not routed",
+				"station", st.ID, "want", st.ListenAddr, "using", addr)
+			m.setStatus(st.ID, func(s *StationStatus) {
+				s.Degraded = true
+				s.LANOK = false
+				s.LastPollError = fmt.Sprintf("listen_addr %q does not match active bind %q", st.ListenAddr, addr)
+			})
+			continue
+		}
+		// The hub routes each datagram to a single station (first match per
+		// serial, first empty-serial catch-all). Admitting a second station
+		// that claims the same serial or the catch-all would silently starve
+		// it, so mark it degraded the way the interceptor marks duplicate
+		// listen paths.
+		if prev, ok := serialOwner[st.SerialNumber]; ok {
+			m.log.Warn("tempest serial conflict; keeping first station",
+				"serial", st.SerialNumber, "keep", prev, "skip", st.ID)
+			m.setStatus(st.ID, func(s *StationStatus) {
+				s.Degraded = true
+				s.LANOK = false
+				s.LastPollError = fmt.Sprintf("serial %q already used by %s", st.SerialNumber, prev)
+			})
+			continue
+		}
+		if strings.TrimSpace(st.SerialNumber) == "" {
+			if catchAllOwner != "" {
+				m.log.Warn("tempest catch-all conflict; keeping first station",
+					"keep", catchAllOwner, "skip", st.ID)
+				m.setStatus(st.ID, func(s *StationStatus) {
+					s.Degraded = true
+					s.LANOK = false
+					s.LastPollError = fmt.Sprintf("catch-all filter already used by %s", catchAllOwner)
+				})
+				continue
+			}
+			catchAllOwner = st.ID
+		} else {
+			serialOwner[st.SerialNumber] = st.ID
+		}
+		routed = append(routed, st)
+		// Clear stale routing/bind errors once the station is routable again.
+		// LANOK stays false until the first device ingest (no poll loop).
+		m.setStatus(st.ID, func(s *StationStatus) {
+			if tempestRoutingError(s.LastPollError) {
+				s.Degraded = false
+				s.LastPollError = ""
+			}
+		})
+	}
+
+	// Hold the rebuild lock across the stop/start/publish window below.
+	// config.Service fires SyncFromConfig callbacks concurrently, and m.mu
+	// only brackets the pointer swap; without this, two overlapping syncs
+	// can stop or republish the same hub.
+	m.rebuildMu.Lock()
+	defer m.rebuildMu.Unlock()
+
+	m.mu.Lock()
+	old := m.tempestHub
+	if len(routed) == 0 {
+		m.tempestHub = nil
+		m.mu.Unlock()
+		if old != nil {
+			old.stop()
+			m.log.Info("tempest listen stopped")
+		}
+		return
+	}
+	if old != nil && old.addr == addr {
+		m.mu.Unlock()
+		old.setRoutes(routed)
+		return
+	}
+	m.tempestHub = nil
+	m.mu.Unlock()
+
+	var pending []tempestJob
+	var lastEmit map[string]time.Time
+	if old != nil {
+		pending = old.takePending()
+		lastEmit = old.snapshotLastEmit()
+		old.stop()
+	}
+
+	hub := newTempestHub(m)
+	hub.setRoutes(routed)
+	if lastEmit != nil {
+		hub.restoreLastEmit(lastEmit)
+	}
+	if err := hub.start(addr); err != nil {
+		m.log.Warn("tempest listen failed", "addr", addr, "error", err)
+		for _, st := range routed {
+			m.setStatus(st.ID, func(s *StationStatus) {
+				s.Degraded = true
+				s.LANOK = false
+				s.LastPollError = fmt.Sprintf("tempest listen failed on %s: %v", addr, err)
+			})
+		}
+		return
+	}
+	// Re-deliver pending jobs, but only for stations still routed by this sync:
+	// a job whose station was de-routed must not post with the old config.
+	routedIDs := make(map[string]struct{}, len(routed))
+	for _, st := range routed {
+		routedIDs[st.ID] = struct{}{}
+	}
+	for _, job := range pending {
+		if _, ok := routedIDs[job.st.ID]; ok {
+			hub.enqueue(job.st, job.obs)
+		}
+	}
+	m.mu.Lock()
+	m.tempestHub = hub
+	m.mu.Unlock()
+	m.log.Info("tempest listen started", "addr", addr, "stations", len(routed))
+}
+
 func interceptorRoutingError(msg string) bool {
 	if msg == "" {
 		return false
@@ -314,6 +491,15 @@ func interceptorRoutingError(msg string) bool {
 	return strings.Contains(msg, "listen_addr") ||
 		strings.Contains(msg, "listen_path") ||
 		strings.Contains(msg, "interceptor listen failed")
+}
+
+func tempestRoutingError(msg string) bool {
+	if msg == "" {
+		return false
+	}
+	return strings.Contains(msg, "listen_addr") ||
+		strings.Contains(msg, "tempest listen failed") ||
+		strings.Contains(msg, "already used by")
 }
 
 // Stop halts all poll workers, the interceptor listener, and catch-up flush.
@@ -331,12 +517,17 @@ func (m *Manager) Stop() {
 	}
 	hub := m.hub
 	m.hub = nil
+	tempestHub := m.tempestHub
+	m.tempestHub = nil
 	m.mu.Unlock()
 	for _, w := range toStop {
 		w.stop()
 	}
 	if hub != nil {
 		hub.stop()
+	}
+	if tempestHub != nil {
+		tempestHub.stop()
 	}
 	<-m.catchupDone
 }
@@ -677,6 +868,10 @@ func (m *Manager) runCatchup() {
 }
 
 func (m *Manager) tickCatchup() {
+	// The watchdog runs on every tick, before the poster and ring gates:
+	// a station that goes silent is a health event even when there is no
+	// queued work and the poster is not configured.
+	m.checkTempestSilence()
 	if m.poster == nil || !m.poster.APIConfigured() {
 		return
 	}
@@ -693,6 +888,55 @@ func (m *Manager) tickCatchup() {
 	if !m.uplink.isOpen() && drained {
 		m.healPostStatusAfterDrain()
 	}
+}
+
+// checkTempestSilence degrades routed Tempest stations that received data
+// and then went quiet. Tempest is push/UDP: a dead console produces no poll
+// error to notice, so without this a disconnected station keeps LANOK=true
+// forever. A station that never sent anything (LastPollAt zero) is not
+// degraded; it is simply waiting for its first report.
+func (m *Manager) checkTempestSilence() {
+	m.mu.Lock()
+	hub := m.tempestHub
+	m.mu.Unlock()
+	if hub == nil {
+		return
+	}
+	routed := hub.routedStationIDs()
+	now := time.Now().UTC()
+	for _, id := range routed {
+		m.mu.Lock()
+		s := m.status[id]
+		m.mu.Unlock()
+		if s.LastPollAt.IsZero() || now.Sub(s.LastPollAt) < tempestSilenceGrace {
+			continue
+		}
+		err := fmt.Errorf("no UDP data for %s (last report %s)", tempestSilenceGrace, s.LastPollAt.UTC().Format(time.RFC3339))
+		m.setStatus(id, func(s *StationStatus) {
+			s.LANOK = false
+			s.Degraded = true
+			s.LastPollError = err.Error()
+		})
+		m.noteTempestSilence(id, err)
+	}
+}
+
+// noteTempestSilence logs a degraded-for-silence station at most once a
+// minute, mirroring noteLANPollOutcome so the 200ms tick does not spam.
+func (m *Manager) noteTempestSilence(stationID string, err error) {
+	m.lanFailLogMu.Lock()
+	last := m.lanFailLogAt[stationID]
+	now := time.Now()
+	shouldInfo := last.IsZero() || now.Sub(last) >= time.Minute
+	if shouldInfo {
+		m.lanFailLogAt[stationID] = now
+	}
+	m.lanFailLogMu.Unlock()
+	if shouldInfo {
+		m.log.Info("tempest station silent", "station", stationID, "error", err)
+		return
+	}
+	m.log.Debug("tempest station silent", "station", stationID, "error", err)
 }
 
 func weatherRequestFromObs(obs *Observation) bridgeapi.WeatherRequest {

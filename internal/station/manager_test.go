@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -262,6 +264,112 @@ func TestEcowittPollMissingTimeSkipsPost(t *testing.T) {
 	defer poster.mu.Unlock()
 	if len(poster.posts) != 0 {
 		t.Fatalf("expected no weather POST without gateway time, got %d", len(poster.posts))
+	}
+}
+
+// TestSyncTempestHubMarksConflictingStationsDegraded covers the shared UDP
+// ingest: the hub routes each datagram to one station (first match per serial,
+// first empty-serial catch-all), so a second station claiming the same serial
+// or the catch-all must be marked degraded instead of silently starved.
+func TestSyncTempestHubMarksConflictingStationsDegraded(t *testing.T) {
+	// Ephemeral UDP port via a closed TCP listener (same trick as the
+	// interceptor tests): both stations bind the same addr, so the conflict
+	// is purely on serial and catch-all routing.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	dir := t.TempDir()
+	svc, err := config.NewService(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AddStation(config.Station{
+		ID:         "station-a",
+		Name:       "A",
+		Type:       config.StationTypeTempestUDP,
+		Enabled:    true,
+		ListenAddr: addr,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AddStation(config.Station{
+		ID:         "station-b",
+		Name:       "B",
+		Type:       config.StationTypeTempestUDP,
+		Enabled:    true,
+		ListenAddr: addr,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	poster := &fakePoster{configured: true}
+	mgr := NewManager(ManagerConfig{ConfigService: svc, Poster: poster})
+	defer mgr.Stop()
+	mgr.SyncFromConfig()
+
+	statusFor := func(id string) StationStatus {
+		for _, s := range mgr.StatusSnapshot() {
+			if s.ID == id {
+				return s
+			}
+		}
+		t.Fatalf("no status for %s", id)
+		return StationStatus{}
+	}
+
+	want := map[string]struct {
+		degraded bool
+		errSub   string
+	}{
+		"station-a": {degraded: false},
+		"station-b": {degraded: true, errSub: "catch-all filter already used by station-a"},
+	}
+	for id, w := range want {
+		s := statusFor(id)
+		if s.Degraded != w.degraded {
+			t.Errorf("%s degraded = %v, want %v (status %+v)", id, s.Degraded, w.degraded, s)
+		}
+		if w.errSub != "" && !strings.Contains(s.LastPollError, w.errSub) {
+			t.Errorf("%s last_poll_error = %q, want substring %q", id, s.LastPollError, w.errSub)
+		}
+	}
+
+	// Serial conflict: give station-a a serial. The catch-all conflict goes
+	// away and station-b (empty serial) is routed, but a third station with
+	// the same serial as station-a must be degraded.
+	if err := svc.UpdateStation("station-a", func(st *config.Station) error {
+		st.SerialNumber = "TEMPEST-1"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AddStation(config.Station{
+		ID:           "station-c",
+		Name:         "C",
+		Type:         config.StationTypeTempestUDP,
+		Enabled:      true,
+		ListenAddr:   addr,
+		SerialNumber: "TEMPEST-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mgr.SyncFromConfig()
+
+	sa := statusFor("station-a")
+	sb := statusFor("station-b")
+	sc := statusFor("station-c")
+	if sa.Degraded || sa.LastPollError != "" {
+		t.Errorf("station-a should be cleared after re-sync, got %+v", sa)
+	}
+	if sb.Degraded || sb.LastPollError != "" {
+		t.Errorf("station-b should be routed (catch-all) after station-a took a serial, got %+v", sb)
+	}
+	if !sc.Degraded || !strings.Contains(sc.LastPollError, "serial \"TEMPEST-1\" already used by station-a") {
+		t.Errorf("station-c should be degraded with serial conflict, got %+v", sc)
 	}
 }
 
@@ -681,29 +789,22 @@ func TestCatchupSuccessClearsLastPostError(t *testing.T) {
 		t.Fatalf("setup: want LastPostError, got %+v", found)
 	}
 
+	// The ring empties the instant the queued request is popped, before the
+	// re-POST completes and clears LastPostError, so ring length is not a
+	// reliable completion signal. Poll for the healed status instead.
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if mgr.ring.Len() == 0 {
-			break
+		for _, s := range mgr.StatusSnapshot() {
+			if s.ID != "station-a" {
+				continue
+			}
+			if s.LastPostError == "" && !s.LastPostAt.IsZero() {
+				return // healed
+			}
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if mgr.ring.Len() != 0 {
-		t.Fatalf("ring len = %d, want drained", mgr.ring.Len())
-	}
-	for _, s := range mgr.StatusSnapshot() {
-		if s.ID != "station-a" {
-			continue
-		}
-		if s.LastPostError != "" {
-			t.Fatalf("LastPostError still %q after catch-up", s.LastPostError)
-		}
-		if s.LastPostAt.IsZero() {
-			t.Fatal("LastPostAt still zero after catch-up")
-		}
-		return
-	}
-	t.Fatal("station-a missing")
+	t.Fatal("LastPostError not cleared after catch-up (timed out)")
 }
 
 func TestUplinkBreakerFailFastQueuesWithoutDial(t *testing.T) {

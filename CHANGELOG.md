@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.14.0] - 2026-12-10
+
+Security update, cut ahead of the station weather adapters: the Go toolchain moves to 1.27.5, a security release, and x/crypto to 0.61.0. The upload path (sftp over SSH) and the camera and HTTP paths (x/net) run on exactly that code.
+
+### Changed
+- **Go**: Toolchain 1.27.4 to 1.27.5 (security fixes to encoding/json, encoding/json/v2, mime, mime/multipart, and net, per go.dev, released 2026-12-08)
+- **Go**: x/crypto v0.59.0 to v0.61.0, x/sys v0.50.0 to v0.51.0, x/net v0.63.0 to v0.65.0; indirects miekg/dns v1.1.73 to v1.1.74 and icholy/digest v1.2.0 to v1.2.1
+- **Docker**: golang builder image 1.27.4-alpine3.24 to 1.27.5-alpine3.25, alpine runtime 3.24.4 to 3.25.0, camera-simulator mediamtx 1.21.4-ffmpeg to 1.22.1-ffmpeg
+- **CI**: codeql-action v4.39.6, setup-node v7.2.0, action-gh-release v3.0.5, golangci-lint v2.16.0, go-version 1.27.5, node-version 24 to 26 (npm suites verified on both majors)
+
+### Release
+- Takes the 2.14.0 slot ahead of schedule. The station weather adapters (MQTT, Tempest UDP, WeatherLinkIP) now target 2.15.0.
+
 ## [2.13.0] - 2026-10-17
 
 ### Changed

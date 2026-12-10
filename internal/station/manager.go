@@ -52,6 +52,14 @@ type Manager struct {
 
 	tempestHub *TempestHub // nil when no tempest stations
 
+	// rebuildMu serializes hub teardown and republish across concurrent
+	// SyncFromConfig callbacks. m.mu only brackets the pointer swap; the
+	// stop/start/publish window it does not cover would otherwise let a
+	// second sync stop or overwrite a hub the first sync just published.
+	// Never held while calling a hub stop or start, so it cannot deadlock
+	// with them.
+	rebuildMu sync.Mutex
+
 	// recentPayloads is an in-memory newest-first log for console (no disk).
 	recentMu       sync.Mutex
 	recentPayloads []PayloadLogEntry
@@ -261,6 +269,13 @@ func (m *Manager) syncInterceptorHub(wanted map[string]config.Station) {
 		})
 	}
 
+	// Hold the rebuild lock across the stop/start/publish window below.
+	// config.Service fires SyncFromConfig callbacks concurrently, and m.mu
+	// only brackets the pointer swap; without this, two overlapping syncs
+	// can stop or republish the same hub.
+	m.rebuildMu.Lock()
+	defer m.rebuildMu.Unlock()
+
 	m.mu.Lock()
 	old := m.hub
 	if len(routes) == 0 {
@@ -393,6 +408,13 @@ func (m *Manager) syncTempestHub(wanted map[string]config.Station) {
 			}
 		})
 	}
+
+	// Hold the rebuild lock across the stop/start/publish window below.
+	// config.Service fires SyncFromConfig callbacks concurrently, and m.mu
+	// only brackets the pointer swap; without this, two overlapping syncs
+	// can stop or republish the same hub.
+	m.rebuildMu.Lock()
+	defer m.rebuildMu.Unlock()
 
 	m.mu.Lock()
 	old := m.tempestHub

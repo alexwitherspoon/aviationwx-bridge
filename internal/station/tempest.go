@@ -205,6 +205,22 @@ func (h *TempestHub) restoreLastEmit(last map[string]time.Time) {
 	}
 }
 
+// routedStationIDs returns the IDs of stations currently routed to this hub
+// (serial-filtered and catch-all). The manager uses it to scope the silence
+// watchdog to stations that should be sending data.
+func (h *TempestHub) routedStationIDs() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]string, 0, len(h.bySerial)+len(h.catchAll))
+	for _, st := range h.bySerial {
+		out = append(out, st.ID)
+	}
+	if len(h.catchAll) > 0 {
+		out = append(out, h.catchAll[0].ID)
+	}
+	return out
+}
+
 // stationFor returns the station that should receive a datagram from a device.
 func (h *TempestHub) stationFor(serial string) (config.Station, bool) {
 	h.mu.Lock()

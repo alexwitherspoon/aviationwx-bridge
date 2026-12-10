@@ -83,6 +83,14 @@ const (
 	// samples are not skipped an extra second when the ticker phase lands just
 	// before the pace window.
 	catchupTickInterval = 200 * time.Millisecond
+
+	// tempestSilenceGrace is how long a routed Tempest station may go without
+	// any UDP datagram before the watchdog marks it degraded. The console
+	// broadcasts obs_st once per minute by default, and pre-175-firmware
+	// power-save mode stretches that toward ~5 minutes, so the grace must
+	// cover ~5 minutes of worst-case silence without degrading a healthy
+	// station.
+	tempestSilenceGrace = 8 * time.Minute
 )
 
 // ManagerConfig wires a Manager.
@@ -860,6 +868,10 @@ func (m *Manager) runCatchup() {
 }
 
 func (m *Manager) tickCatchup() {
+	// The watchdog runs on every tick, before the poster and ring gates:
+	// a station that goes silent is a health event even when there is no
+	// queued work and the poster is not configured.
+	m.checkTempestSilence()
 	if m.poster == nil || !m.poster.APIConfigured() {
 		return
 	}
@@ -876,6 +888,55 @@ func (m *Manager) tickCatchup() {
 	if !m.uplink.isOpen() && drained {
 		m.healPostStatusAfterDrain()
 	}
+}
+
+// checkTempestSilence degrades routed Tempest stations that received data
+// and then went quiet. Tempest is push/UDP: a dead console produces no poll
+// error to notice, so without this a disconnected station keeps LANOK=true
+// forever. A station that never sent anything (LastPollAt zero) is not
+// degraded; it is simply waiting for its first report.
+func (m *Manager) checkTempestSilence() {
+	m.mu.Lock()
+	hub := m.tempestHub
+	m.mu.Unlock()
+	if hub == nil {
+		return
+	}
+	routed := hub.routedStationIDs()
+	now := time.Now().UTC()
+	for _, id := range routed {
+		m.mu.Lock()
+		s := m.status[id]
+		m.mu.Unlock()
+		if s.LastPollAt.IsZero() || now.Sub(s.LastPollAt) < tempestSilenceGrace {
+			continue
+		}
+		err := fmt.Errorf("no UDP data for %s (last report %s)", tempestSilenceGrace, s.LastPollAt.UTC().Format(time.RFC3339))
+		m.setStatus(id, func(s *StationStatus) {
+			s.LANOK = false
+			s.Degraded = true
+			s.LastPollError = err.Error()
+		})
+		m.noteTempestSilence(id, err)
+	}
+}
+
+// noteTempestSilence logs a degraded-for-silence station at most once a
+// minute, mirroring noteLANPollOutcome so the 200ms tick does not spam.
+func (m *Manager) noteTempestSilence(stationID string, err error) {
+	m.lanFailLogMu.Lock()
+	last := m.lanFailLogAt[stationID]
+	now := time.Now()
+	shouldInfo := last.IsZero() || now.Sub(last) >= time.Minute
+	if shouldInfo {
+		m.lanFailLogAt[stationID] = now
+	}
+	m.lanFailLogMu.Unlock()
+	if shouldInfo {
+		m.log.Info("tempest station silent", "station", stationID, "error", err)
+		return
+	}
+	m.log.Debug("tempest station silent", "station", stationID, "error", err)
 }
 
 func weatherRequestFromObs(obs *Observation) bridgeapi.WeatherRequest {

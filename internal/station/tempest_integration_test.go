@@ -778,3 +778,81 @@ func TestTempestListenEmptyIDUsesPreview(t *testing.T) {
 		t.Errorf("observed_at epoch = %d, want 1588948614", obs.ObservedAt.Unix())
 	}
 }
+
+// TestTempestSilenceWatchdog covers the no-data watchdog: a routed Tempest
+// station that stops sending datagrams must be marked degraded after the
+// silence grace, and a new datagram must restore it. The test backdates
+// LastPollAt instead of waiting the 8-minute grace, so the only real wait is
+// the 1.1s sleep past the pacing gate.
+func TestTempestSilenceWatchdog(t *testing.T) {
+	dir := t.TempDir()
+	svc, err := config.NewService(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := svc.AddStation(config.Station{
+		ID:         "station-tempest",
+		Name:       "Tempest",
+		Type:       config.StationTypeTempestUDP,
+		Enabled:    true,
+		ListenAddr: "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	poster := &fakePoster{configured: true}
+	mgr := NewManager(ManagerConfig{ConfigService: svc, Poster: poster})
+	mgr.SyncFromConfig()
+	defer mgr.Stop()
+
+	if mgr.tempestHub == nil || mgr.tempestHub.localAddr() == nil {
+		t.Fatal("tempest hub not started")
+	}
+	addr := mgr.tempestHub.localAddr()
+	conn, err := net.DialUDP("udp", nil, addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	payload := []byte(`{"serial_number":"ST-00000512","type":"obs_st","hub_sn":"HB-00013030","obs":[[1588948614,0.18,0.22,0.27,144,6,1017.57,22.37,50.26,328,0.03,3,0.0,0,0,0,2.410,1]],"firmware_revision":129}`)
+
+	waitFor := func(what string, ok func(StationStatus) bool) {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			for _, s := range mgr.StatusSnapshot() {
+				if s.ID == st.ID && ok(s) {
+					return
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", what)
+	}
+
+	// 1. A valid report makes the station LANOK and stamps LastPollAt.
+	if _, err := conn.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("station LANOK after first report", func(s StationStatus) bool {
+		return s.LANOK && !s.Degraded && !s.LastPollAt.IsZero()
+	})
+
+	// 2. Backdate LastPollAt past the grace; the next 200ms catchup tick
+	// must degrade the silent station.
+	mgr.setStatus(st.ID, func(s *StationStatus) {
+		s.LastPollAt = time.Now().UTC().Add(-2 * tempestSilenceGrace)
+	})
+	waitFor("silent station degraded", func(s StationStatus) bool {
+		return s.Degraded && !s.LANOK
+	})
+
+	// 3. A new report restores the station. Wait past the 1 Hz pacing gate
+	// so the second report is not dropped as a duplicate.
+	time.Sleep(1100 * time.Millisecond)
+	if _, err := conn.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("station recovery after new report", func(s StationStatus) bool {
+		return s.LANOK && !s.Degraded
+	})
+}

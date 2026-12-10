@@ -194,3 +194,23 @@ func TestValidateTempestUDPStation(t *testing.T) {
 		t.Fatalf("listen_addr 127.0.0.1:0: %v", err)
 	}
 }
+
+func TestValidateWeatherLinkIPStation(t *testing.T) {
+	st := Station{
+		ID:   "station-wlip",
+		Name: "WeatherLinkIP",
+		Type: StationTypeWeatherLinkIP,
+		Host: "192.168.1.70",
+	}
+	NormalizeStationDefaults(&st)
+	if st.PollIntervalSeconds != DefaultWeatherLinkIPPollIntervalSeconds {
+		t.Fatalf("poll_interval_seconds = %d, want default %d", st.PollIntervalSeconds, DefaultWeatherLinkIPPollIntervalSeconds)
+	}
+	if err := ValidateStation(st); err != nil {
+		t.Fatal(err)
+	}
+	st.Host = ""
+	if err := ValidateStation(st); err == nil {
+		t.Fatal("expected host required error")
+	}
+}

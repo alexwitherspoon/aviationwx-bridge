@@ -44,7 +44,7 @@ func (s *Server) addStation(w http.ResponseWriter, r *http.Request) {
 		st.Type = config.StationTypeDavisWeatherLinkLive
 	}
 	switch st.Type {
-	case config.StationTypeDavisWeatherLinkLive, config.StationTypeHTTPInterceptor, config.StationTypeEcowittGateway, config.StationTypeTempestUDP, config.StationTypeWeatherLinkIP:
+	case config.StationTypeDavisWeatherLinkLive, config.StationTypeHTTPInterceptor, config.StationTypeEcowittGateway, config.StationTypeTempestUDP, config.StationTypeWeatherLinkIP, config.StationTypeMQTT:
 		// ok
 	default:
 		http.Error(w, fmt.Sprintf("unsupported station type %q", st.Type), http.StatusBadRequest)
@@ -192,6 +192,60 @@ func (s *Server) updateStation(w http.ResponseWriter, r *http.Request, stationID
 			}
 			st.SerialNumber = serial
 		}
+		if v, ok := raw["broker_url"]; ok {
+			var u string
+			if err := json.Unmarshal(v, &u); err != nil {
+				return fmt.Errorf("broker_url: %w", err)
+			}
+			// A broker change must not carry the stored password to the new
+			// broker: the password was entered for the old endpoint. Clear it
+			// so the next connect does not send an old credential to a new one.
+			// Compare normalized forms (default port filled in) so a portless
+			// re-entry of the same broker is not mistaken for a change. A new
+			// password in the same request still applies, since the password
+			// block runs after this one.
+			probe := config.Station{Type: st.Type, BrokerURL: u}
+			config.NormalizeStationDefaults(&probe)
+			if probe.BrokerURL != st.BrokerURL {
+				st.Password = ""
+			}
+			st.BrokerURL = u
+		}
+		if v, ok := raw["topic"]; ok {
+			var topic string
+			if err := json.Unmarshal(v, &topic); err != nil {
+				return fmt.Errorf("topic: %w", err)
+			}
+			st.Topic = topic
+		}
+		if v, ok := raw["username"]; ok {
+			var user string
+			if err := json.Unmarshal(v, &user); err != nil {
+				return fmt.Errorf("username: %w", err)
+			}
+			// A username change must not carry the stored password to the
+			// new user: the password was entered for the old credential.
+			// Clear it so the next connect does not send an old user's
+			// password under a new username. Compare trimmed forms, since
+			// the stored username is already trimmed by normalization. A
+			// new password in the same request still applies, since the
+			// password block runs after this one.
+			if strings.TrimSpace(user) != st.Username {
+				st.Password = ""
+			}
+			st.Username = user
+		}
+		// password is write-only: omitting or sending empty keeps the current value,
+		// a non-empty value overwrites. The stored value is never returned via API.
+		if v, ok := raw["password"]; ok {
+			var pw string
+			if err := json.Unmarshal(v, &pw); err != nil {
+				return fmt.Errorf("password: %w", err)
+			}
+			if pw != "" {
+				st.Password = pw
+			}
+		}
 		return nil
 	})
 	if err != nil {
@@ -227,6 +281,12 @@ func stationToMap(st config.Station) map[string]interface{} {
 	case config.StationTypeTempestUDP:
 		m["listen_addr"] = st.ListenAddr
 		m["serial_number"] = st.SerialNumber
+	case config.StationTypeMQTT:
+		m["broker_url"] = st.BrokerURL
+		m["topic"] = st.Topic
+		m["username"] = st.Username
+		// password is never returned; only a set-flag so the UI can show state.
+		m["password_set"] = st.Password != ""
 	default:
 		m["host"] = st.Host
 		m["poll_interval_seconds"] = st.PollIntervalSeconds

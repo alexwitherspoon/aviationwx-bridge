@@ -33,16 +33,21 @@ const gillMaxFrame = 4 << 10
 
 // gillStaleFrameWindow is how old a frame's System Date and Time may be
 // before the bridge treats the station clock as unset or unsynced. It must
-// exceed the largest site-timezone offset (14 h) so a local-configured clock
-// can never read stale, and it sits far above the core's 15-minute station
-// clock tolerance, so a frame that passes here is still fresh when the core
-// frames it. A factory-default Gill clock reads 2000-01-01 and lands here.
+// exceed the largest site-timezone offset (14 h) so a local-configured
+// clock can never read stale. It is deliberately looser than the core's
+// ~15-minute station clock tolerance: the bridge cannot know the site
+// timezone, so it admits any clock the core could still frame, and the
+// core is the final gate. A factory-default Gill clock reads 2000-01-01
+// and lands here.
 const gillStaleFrameWindow = 24 * time.Hour
 
-// gillFutureSkew mirrors the core's BRIDGE_WEATHER_FUTURE_SKEW_SECONDS: a
-// frame time that far ahead of the bridge clock is a broken clock, not a
-// skew, and the core's store rejects it at POST time anyway.
-const gillFutureSkew = 60 * time.Second
+// gillFutureWindow is the mirror of gillStaleFrameWindow in the future
+// direction. A local-configured instrument at a positive UTC offset reads
+// ahead of the bridge clock, up to 14 h, so the window must exceed that or
+// such a station degrades on sight; the core re-frames the wall clock and
+// is the final gate (its freshness and future-skew store checks sit
+// inside this window).
+const gillFutureWindow = 24 * time.Hour
 
 // errGillNoObsTime marks a Gill frame with no System Date and Time field
 // (for example a MetPak report configured without one). The POST is skipped
@@ -56,7 +61,8 @@ var errGillNoObsTime = errors.New("gill frame has no observation time")
 var errGillClockStale = errors.New("gill frame time is stale; station clock is unset or not synced")
 
 // errGillClockFuture marks a frame whose System Date and Time is more than
-// gillFutureSkew ahead of the bridge clock.
+// gillFutureWindow ahead of the bridge clock: a broken clock, not a
+// positive-offset local one.
 var errGillClockFuture = errors.New("gill frame time is in the future; check the station clock")
 
 // gillTimeRe matches the ISO System Date and Time field of the Gill ASCII
@@ -128,10 +134,16 @@ func (r *gillFrameReader) feed(data []byte) [][]byte {
 				}
 			} else {
 				// A non-hex byte where the checksum must be: the body's
-				// checksum never arrived, so the body is lost.
+				// checksum never arrived, so the body is lost. If the byte
+				// is the next frame's STX (terminator configured to none),
+				// resynchronize on it instead of discarding it.
 				r.dropped++
-				r.state = gillOutside
 				r.body = r.body[:0]
+				if b == gillSTX {
+					r.state = gillBody
+				} else {
+					r.state = gillOutside
+				}
 			}
 		}
 	}
@@ -209,7 +221,7 @@ func buildGillObservation(cfg config.Station, body []byte, now time.Time) (*Obse
 	if age > gillStaleFrameWindow {
 		return nil, errGillClockStale
 	}
-	if age < -gillFutureSkew {
+	if age < -gillFutureWindow {
 		return nil, errGillClockFuture
 	}
 	return &Observation{
@@ -699,7 +711,11 @@ func (m *Manager) TestGillASCII(ctx context.Context, st config.Station) (*Observ
 
 	reader := &gillFrameReader{}
 	buf := make([]byte, 4096)
-	capture := time.After(gillTestCaptureTimeout)
+	// Wall-clock capture deadline, consulted on every loop pass including
+	// the data path: a stream that is never silent (garbage, a wrong baud
+	// rate) must still lose to the capture window instead of spinning until
+	// the peer closes the connection.
+	captureAt := time.Now().Add(gillTestCaptureTimeout)
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(gillTestReadWindow))
 		n, rerr := conn.Read(buf)
@@ -716,18 +732,17 @@ func (m *Manager) TestGillASCII(ctx context.Context, st config.Station) (*Observ
 				return obs, nil
 			}
 		}
+		if time.Now().After(captureAt) {
+			return nil, fmt.Errorf("no valid frame received within %s (is the station streaming?)", gillTestCaptureTimeout)
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if rerr != nil {
 			var netErr net.Error
-			if errors.As(rerr, &netErr) && netErr.Timeout() {
-				// Silence: keep waiting until the capture window closes.
-				select {
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				case <-capture:
-					return nil, fmt.Errorf("no valid frame received within %s (is the station streaming?)", gillTestCaptureTimeout)
-				}
+			if !(errors.As(rerr, &netErr) && netErr.Timeout()) {
+				return nil, fmt.Errorf("gill stream: %w", rerr)
 			}
-			return nil, fmt.Errorf("gill stream: %w", rerr)
 		}
 	}
 }

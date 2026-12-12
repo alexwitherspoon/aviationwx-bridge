@@ -331,6 +331,38 @@ func TestGillTestGillASCII_SilentStream(t *testing.T) {
 	}
 }
 
+func TestGillTestGillASCII_NonSilentGarbage(t *testing.T) {
+	// A stream that never falls silent but never forms a frame (wrong baud
+	// rate, wrong port on a noisy device): the capture window must still
+	// bound the Test instead of spinning until the peer closes the
+	// connection.
+	serve := func(t *testing.T, conn net.Conn) {
+		defer conn.Close()
+		stop := time.Now().Add(10 * time.Second)
+		for time.Now().Before(stop) {
+			if _, err := conn.Write([]byte("ZZZZZZZZZZ")); err != nil {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	addr := startGillStreamServer(t, serve)
+
+	st, mgr, _ := gillTestStation(t, addr)
+	start := time.Now()
+	_, err := mgr.TestGillASCII(t.Context(), st)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected a timeout error for a frameless stream")
+	}
+	if want := "no valid frame received within"; !strings.Contains(err.Error(), want) {
+		t.Errorf("error = %q, want it to mention %q", err.Error(), want)
+	}
+	if elapsed > 8*time.Second {
+		t.Errorf("Test took %s; the capture window should bound it", elapsed)
+	}
+}
+
 func TestGillTestGillASCII_DialFails(t *testing.T) {
 	// A closed listener's address refuses the connect.
 	lis, err := net.Listen("tcp", "127.0.0.1:0")

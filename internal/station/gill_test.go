@@ -186,6 +186,33 @@ func TestGillFrameReader_LowercaseChecksum(t *testing.T) {
 	}
 }
 
+// gillTestFrameNoTerminator is gillTestFrame without the CRLF line
+// terminator (ASCTERM configured to none).
+func gillTestFrameNoTerminator(body string) []byte {
+	f := gillTestFrame(body)
+	return f[:len(f)-2]
+}
+
+func TestGillFrameReader_MissingChecksumKeepsNextSTX(t *testing.T) {
+	// Terminator configured to none: the byte after a lost checksum is the
+	// next frame's STX. Resynchronizing on it keeps the next frame instead
+	// of consuming it as outside noise.
+	body1 := "Q,090,003.30,001,2026-12-10T12:00:00,+05.0,0000"
+	var raw []byte
+	raw = append(raw, gillSTX)
+	raw = append(raw, body1...)
+	raw = append(raw, gillETX) // checksum lost entirely, no terminator
+	raw = append(raw, gillTestFrameNoTerminator(gillBodyGMX240)...)
+	r := &gillFrameReader{}
+	frames := r.feed(raw)
+	if len(frames) != 1 || string(frames[0]) != gillBodyGMX240 {
+		t.Fatalf("frames = %d, want the clean second frame", len(frames))
+	}
+	if r.takeDropped() != 1 {
+		t.Fatal("the first body should count as one drop")
+	}
+}
+
 func TestGillFrameReader_OverlongBody(t *testing.T) {
 	// A stream that lost its ETX must not accumulate without bound: the
 	// reader discards the partial body and resynchronizes on the next STX.
@@ -309,8 +336,8 @@ func TestBuildGillObservation(t *testing.T) {
 		t.Fatalf("factory clock: err = %v, want errGillClockStale", err)
 	}
 
-	// Future clock: the core would reject it at store time anyway.
-	future := "Q,180,000.06,133,000.21,2026-12-10T12:02:00,+05.0,0000"
+	// Broken clock two days ahead: outside the symmetric window.
+	future := "Q,180,000.06,133,000.21,2026-12-12T12:00:00,+05.0,0000"
 	if _, err := buildGillObservation(cfg, []byte(future), now); !errors.Is(err, errGillClockFuture) {
 		t.Fatalf("future clock: err = %v, want errGillClockFuture", err)
 	}
@@ -325,5 +352,18 @@ func TestBuildGillObservation_StationLocalClockIsNotStale(t *testing.T) {
 	body := "Q,180,000.06,133,000.21,2026-12-10T10:00:00,+05.0,0000"
 	if _, err := buildGillObservation(cfg, []byte(body), now); err != nil {
 		t.Fatalf("8 h offset: err = %v, want accepted", err)
+	}
+}
+
+func TestBuildGillObservation_PositiveOffsetLocalClockIsNotFuture(t *testing.T) {
+	// The mirror case: a local-configured instrument at UTC+13 (New Zealand
+	// in summer) reads 13 hours ahead of the bridge clock. The window must
+	// be symmetric or such a station degrades on sight; the core re-frames
+	// the wall clock and is the final gate.
+	cfg := config.Station{ID: "station-gill", Type: config.StationTypeGillASCII}
+	now := time.Date(2026, 12, 10, 18, 0, 0, 0, time.UTC)
+	body := "Q,180,000.06,133,000.21,2026-12-11T07:00:00,+05.0,0000"
+	if _, err := buildGillObservation(cfg, []byte(body), now); err != nil {
+		t.Fatalf("UTC+13 local clock: err = %v, want accepted", err)
 	}
 }

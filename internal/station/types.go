@@ -15,6 +15,7 @@ const (
 	ProviderTempestUDP           = config.StationTypeTempestUDP
 	ProviderWeatherLinkIP        = config.StationTypeWeatherLinkIP
 	ProviderMQTT                 = config.StationTypeMQTT
+	ProviderGillASCII            = config.StationTypeGillASCII
 )
 
 // GlobalMinPollInterval is the hard ceiling: never sample faster than 1 Hz.

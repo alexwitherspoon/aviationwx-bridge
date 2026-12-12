@@ -321,3 +321,40 @@ func TestNormalizeMQTTBrokerURL(t *testing.T) {
 		t.Fatalf("broker_url = %q, want uppercase scheme normalized with default port", st.BrokerURL)
 	}
 }
+
+func TestValidateGillASCIISTation(t *testing.T) {
+	st := Station{
+		ID:   "station-gill",
+		Name: "Gill",
+		Type: StationTypeGillASCII,
+		Host: "192.168.1.80",
+	}
+	NormalizeStationDefaults(&st)
+	if st.Host != "192.168.1.80:"+DefaultGillASCIIPort {
+		t.Fatalf("host = %q, want default port appended", st.Host)
+	}
+	if err := ValidateStation(st); err != nil {
+		t.Fatal(err)
+	}
+
+	// A port the operator chose is left untouched.
+	st.Host = "192.168.1.80:9000"
+	NormalizeStationDefaults(&st)
+	if st.Host != "192.168.1.80:9000" {
+		t.Fatalf("host = %q, want port preserved", st.Host)
+	}
+	if err := ValidateStation(st); err != nil {
+		t.Fatal(err)
+	}
+
+	st.Host = ""
+	if err := ValidateStation(st); err == nil {
+		t.Fatal("expected host required error")
+	}
+	for _, bad := range []string{"192.168.1.80:", "192.168.1.80:abc", "192.168.1.80:0", "192.168.1.80:65536"} {
+		st.Host = bad
+		if err := ValidateStation(st); err == nil {
+			t.Fatalf("host %q: expected invalid port error", bad)
+		}
+	}
+}

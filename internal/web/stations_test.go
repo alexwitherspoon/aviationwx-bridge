@@ -362,6 +362,67 @@ func TestStationsMQTTUsernameChangeClearsPassword(t *testing.T) {
 	})
 }
 
+func TestStationsGillCRUD(t *testing.T) {
+	server := testServerWithAuth(t, ServerConfig{})
+	pass := server.configService.GetWebPassword()
+
+	post := func(body map[string]interface{}) (int, map[string]interface{}, string) {
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, "/api/stations", bytes.NewReader(raw))
+		req.SetBasicAuth("admin", pass)
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		server.GetMux().ServeHTTP(w, req)
+		var m map[string]interface{}
+		_ = json.Unmarshal(w.Body.Bytes(), &m)
+		return w.Code, m, w.Body.String()
+	}
+
+	t.Run("create with portless host gets the MetStream default port", func(t *testing.T) {
+		code, got, rawBody := post(map[string]interface{}{
+			"name":    "Gill",
+			"type":    config.StationTypeGillASCII,
+			"enabled": true,
+			"host":    "192.168.1.80",
+		})
+		if code != http.StatusCreated {
+			t.Fatalf("status = %d body=%s", code, rawBody)
+		}
+		if got["host"] != "192.168.1.80:8023" {
+			t.Fatalf("host = %v, want the default port appended", got["host"])
+		}
+		if _, has := got["poll_interval_seconds"]; has {
+			t.Fatal("gill stations have no poll interval; the stream is the instrument's rate")
+		}
+	})
+
+	t.Run("create with an explicit port is preserved", func(t *testing.T) {
+		_, got, rawBody := post(map[string]interface{}{
+			"name":    "Gill 2",
+			"type":    config.StationTypeGillASCII,
+			"enabled": true,
+			"host":    "192.168.1.80:9000",
+		})
+		if rawBody == "" {
+			t.Fatal("empty body")
+		}
+		if got["host"] != "192.168.1.80:9000" {
+			t.Fatalf("host = %v, want the operator's port kept", got["host"])
+		}
+	})
+
+	t.Run("create without a host is rejected", func(t *testing.T) {
+		code, _, rawBody := post(map[string]interface{}{
+			"name":    "Gill 3",
+			"type":    config.StationTypeGillASCII,
+			"enabled": true,
+		})
+		if code != http.StatusBadRequest {
+			t.Fatalf("status = %d body=%s, want 400", code, rawBody)
+		}
+	})
+}
+
 func TestStationsCreateRejectsFastPoll(t *testing.T) {
 	server := testServerWithAuth(t, ServerConfig{})
 	pass := server.configService.GetWebPassword()

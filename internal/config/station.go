@@ -17,6 +17,7 @@ const (
 	StationTypeTempestUDP           = "tempest_udp"
 	StationTypeWeatherLinkIP        = "davis_weatherlink_ip"
 	StationTypeMQTT                 = "mqtt"
+	StationTypeGillASCII            = "gill_ascii"
 )
 
 // DefaultDavisPollIntervalSeconds is the Davis Local API current_conditions floor.
@@ -41,6 +42,11 @@ const HTTPInterceptorDialectWunderground = "wunderground"
 
 // DefaultTempestUDPListenAddr is the shared UDP ingest bind for tempest stations.
 const DefaultTempestUDPListenAddr = "0.0.0.0:50222"
+
+// DefaultGillASCIIPort is the Gill ASCII stream dial port. It is the MetStream
+// 100 Thru Mode default (issue #110), and the port most serial-to-TCP
+// bridges in front of a Gill instrument are left on.
+const DefaultGillASCIIPort = "8023"
 
 // Station is a LAN weather station configuration (file-per-station under stations/).
 // Wind is assumed true-north install; there is no magnetic mode.
@@ -156,7 +162,22 @@ func NormalizeStationDefaults(st *Station) {
 		st.Topic = strings.TrimSpace(st.Topic)
 		st.Username = strings.TrimSpace(st.Username)
 		// Password is left untrimmed: it is an opaque secret.
+	case StationTypeGillASCII:
+		st.Host = normalizeGillHost(strings.TrimSpace(st.Host))
 	}
+}
+
+// normalizeGillHost appends the default TCP port to a portless host so the
+// dialer and the console agree on the address. A host that already carries a
+// port is left untouched; validation rejects what SplitHostPort cannot parse.
+func normalizeGillHost(raw string) string {
+	if raw == "" {
+		return raw
+	}
+	if strings.Contains(raw, ":") {
+		return raw
+	}
+	return raw + ":" + DefaultGillASCIIPort
 }
 
 // ValidateStation reports whether a station config is persistable.
@@ -180,6 +201,8 @@ func ValidateStation(st Station) error {
 		return validateTempestUDPStation(st)
 	case StationTypeMQTT:
 		return validateMQTTStation(st)
+	case StationTypeGillASCII:
+		return validateGillASCIISTation(st)
 	case "":
 		return fmt.Errorf("station type is required")
 	default:
@@ -222,6 +245,35 @@ func validateTempestUDPStation(st Station) error {
 	}
 	if port < 0 || port > 65535 {
 		return fmt.Errorf("listen_addr port must be 0-65535 (got %d)", port)
+	}
+	return nil
+}
+
+// validateGillASCIISTation reports whether a gill_ascii station config is
+// persistable: host is host:port with a dialable TCP port. The port is the
+// serial-to-TCP bridge (MetStream 100 Thru Mode by default) that passes the
+// instrument's ASCII stream.
+func validateGillASCIISTation(st Station) error {
+	host := strings.TrimSpace(st.Host)
+	if host == "" {
+		return fmt.Errorf("station host is required")
+	}
+	if !strings.Contains(host, ":") {
+		host += ":" + DefaultGillASCIIPort
+	}
+	_, portStr, err := net.SplitHostPort(host)
+	if err != nil {
+		return fmt.Errorf("host must be host:port (got %q)", st.Host)
+	}
+	if portStr == "" {
+		return fmt.Errorf("host missing port (got %q)", st.Host)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return fmt.Errorf("host port must be an integer (got %q)", portStr)
+	}
+	if port < 1 || port > 65535 {
+		return fmt.Errorf("host port must be 1-65535 (got %d)", port)
 	}
 	return nil
 }

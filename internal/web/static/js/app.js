@@ -459,6 +459,7 @@ function updateStationsDisplay() {
             const isTempest = cfg.type === 'tempest_udp';
             const isWeatherLinkIP = cfg.type === 'davis_weatherlink_ip';
             const isMqtt = cfg.type === 'mqtt';
+            const isGill = cfg.type === 'gill_ascii';
             const needsTxid = cfg.type === 'davis_weatherlink_live' && (cfg.txid == null || cfg.txid === '');
             let lanLabel = 'Offline';
             let lanClass = 'error';
@@ -485,7 +486,7 @@ function updateStationsDisplay() {
                 ? 'Davis WeatherLink Live'
                 : (isInterceptor
                     ? 'HTTP Interceptor (WU)'
-                    : (isEcowitt ? 'Ecowitt / Ambient Gateway' : (isTempest ? 'Tempest UDP' : (isWeatherLinkIP ? 'Davis WeatherLinkIP' : (isMqtt ? 'MQTT Subscriber' : escapeHtml(cfg.type || 'Station'))))));
+                    : (isEcowitt ? 'Ecowitt / Ambient Gateway' : (isTempest ? 'Tempest UDP' : (isWeatherLinkIP ? 'Davis WeatherLinkIP' : (isMqtt ? 'MQTT Subscriber' : (isGill ? 'Gill ASCII Stream' : escapeHtml(cfg.type || 'Station')))))));
             const txidLabel = isInterceptor
                 ? (cfg.listen_path ? escapeHtml(cfg.listen_path) : 'WU path')
                 : (isEcowitt
@@ -496,7 +497,8 @@ function updateStationsDisplay() {
                             ? 'TCP 22222'
                             : (isMqtt
                                 ? (cfg.topic ? `topic ${escapeHtml(cfg.topic)}` : 'no topic')
-                                : (cfg.txid != null ? `Transmitter ${escapeHtml(String(cfg.txid))}` : 'No transmitter')))));
+                                : (isGill ? 'ASCII stream'
+                                    : (cfg.txid != null ? `Transmitter ${escapeHtml(String(cfg.txid))}` : 'No transmitter'))))));
             return `
             <div class="station-card" data-station-id="${escapeHtml(cfg.id)}">
                 <div class="station-card-header">
@@ -570,8 +572,9 @@ function getStationFormHtml(st = null) {
     const isTempest = typ === 'tempest_udp';
     const isWeatherLinkIP = typ === 'davis_weatherlink_ip';
     const isMqtt = typ === 'mqtt';
+    const isGill = typ === 'gill_ascii';
     const pollFloor = isWeatherLinkIP ? 60 : 10;
-    const showHostPoll = !isInterceptor && !isTempest && !isMqtt;
+    const showHostPoll = !isInterceptor && !isTempest && !isMqtt && !isGill;
     const showTxid = typ === 'davis_weatherlink_live';
     const listenAddr = st?.listen_addr || '0.0.0.0:8090';
     const listenPath = st?.listen_path || '/weatherstation/updateweatherstation.php';
@@ -582,6 +585,7 @@ function getStationFormHtml(st = null) {
     const topic = st?.topic || '';
     const username = st?.username || '';
     const passwordSet = Boolean(st?.password_set);
+    const gillHost = st?.host || '';
     const hostHelp = isEcowitt
         ? 'Prefer a static IP. Discover probes GET /get_livedata_info on your LAN (/24-/30). Point the wind vane true north. Missing gateway time (common_list 0x18) skips weather upload.'
         : (isWeatherLinkIP
@@ -611,6 +615,7 @@ function getStationFormHtml(st = null) {
                         <option value="tempest_udp" ${typ === 'tempest_udp' ? 'selected' : ''}>WeatherFlow Tempest (UDP)</option>
                         <option value="davis_weatherlink_ip" ${typ === 'davis_weatherlink_ip' ? 'selected' : ''}>Davis WeatherLinkIP (legacy LAN)</option>
                         <option value="mqtt" ${typ === 'mqtt' ? 'selected' : ''}>MQTT Subscriber (LAN)</option>
+                        <option value="gill_ascii" ${typ === 'gill_ascii' ? 'selected' : ''}>Gill ASCII Stream (LAN)</option>
                         <option value="http_interceptor" ${typ === 'http_interceptor' ? 'selected' : ''}>HTTP Interceptor (Weather Underground)</option>
                     </select>
                 </div>
@@ -667,6 +672,16 @@ function getStationFormHtml(st = null) {
                         <label for="stPassword">Password (optional)</label>
                         <input type="password" id="stPassword" class="form-control" placeholder="${passwordSet ? 'set' : ''}">
                         <p class="form-help">Leave blank to keep the current password. Not shown after saving.</p>
+                    </div>
+                </div>
+                <div id="stationGillFields" ${isGill ? '' : 'hidden'}>
+                    <div class="form-group">
+                        <label for="stGillHost">Stream host:port</label>
+                        <input type="text" id="stGillHost" class="form-control"
+                               value="${escapeHtml(gillHost)}"
+                               placeholder="192.168.1.80:8023"
+                               ${isGill ? 'required' : ''}>
+                        <p class="form-help">TCP endpoint of the serial-to-TCP bridge in front of the Gill station (MetStream 100 Thru Mode defaults to port 8023; port 8023 is assumed when you enter a host without one). The bridge holds the stream and reads frames at the station's own rate. Set the station clock to UTC (TZOFFSET +00.00 or GPS autotime); a frame with no valid time skips the upload. The stream is passive, so there is no Discover: enter the address manually.</p>
                     </div>
                 </div>
                 <div id="stationInterceptorFields" ${isInterceptor ? '' : 'hidden'}>
@@ -746,11 +761,13 @@ function onStationTypeChange() {
     const isTempest = typ === 'tempest_udp';
     const isWeatherLinkIP = typ === 'davis_weatherlink_ip';
     const isMqtt = typ === 'mqtt';
+    const isGill = typ === 'gill_ascii';
     const davis = document.getElementById('stationDavisFields');
     const discoverRow = document.getElementById('stationDiscoverRow');
     const interceptor = document.getElementById('stationInterceptorFields');
     const tempest = document.getElementById('stationTempestFields');
     const mqtt = document.getElementById('stationMqttFields');
+    const gill = document.getElementById('stationGillFields');
     const txid = document.getElementById('stationTxidSection');
     const testBtn = document.getElementById('stationTestBtn');
     const host = document.getElementById('stHost');
@@ -760,14 +777,16 @@ function onStationTypeChange() {
     const poll = document.getElementById('stPoll');
     const brokerUrl = document.getElementById('stBrokerUrl');
     const topic = document.getElementById('stTopic');
-    if (davis) davis.hidden = isInterceptor || isTempest || isMqtt;
+    const gillHost = document.getElementById('stGillHost');
+    if (davis) davis.hidden = isInterceptor || isTempest || isMqtt || isGill;
     if (discoverRow) discoverRow.hidden = isWeatherLinkIP;
     if (interceptor) interceptor.hidden = !isInterceptor;
     if (tempest) tempest.hidden = !isTempest;
     if (mqtt) mqtt.hidden = !isMqtt;
+    if (gill) gill.hidden = !isGill;
     if (txid) txid.hidden = !isDavis;
-    if (testBtn) testBtn.textContent = isInterceptor ? 'Test receive' : (isTempest ? 'Test listen' : (isMqtt ? 'Test subscription' : 'Test poll'));
-    if (host) host.required = !isInterceptor && !isTempest && !isMqtt;
+    if (testBtn) testBtn.textContent = isInterceptor ? 'Test receive' : (isTempest ? 'Test listen' : (isMqtt ? 'Test subscription' : (isGill ? 'Test stream' : 'Test poll')));
+    if (host) host.required = !isInterceptor && !isTempest && !isMqtt && !isGill;
     if (listenAddr) listenAddr.required = isInterceptor;
     if (listenPath) listenPath.required = isInterceptor;
     if (poll) {
@@ -780,6 +799,7 @@ function onStationTypeChange() {
     }
     if (brokerUrl) brokerUrl.required = isMqtt;
     if (topic) topic.required = isMqtt;
+    if (gillHost) gillHost.required = isGill;
     if (hostHelp) {
         hostHelp.textContent = typ === 'ecowitt_gateway'
             ? 'Prefer a static IP. Discover probes GET /get_livedata_info on your LAN (/24-/30). Point the wind vane true north. Missing gateway time (common_list 0x18) skips weather upload.'
@@ -826,6 +846,12 @@ function buildStationConfigFromForm() {
         body.username = username;
         const password = document.getElementById('stPassword')?.value;
         if (password) body.password = password;
+        return body;
+    }
+    if (type === 'gill_ascii') {
+        const gillHost = document.getElementById('stGillHost')?.value?.trim();
+        if (!gillHost) return null;
+        body.host = gillHost;
         return body;
     }
     const host = document.getElementById('stHost')?.value?.trim();
@@ -1063,7 +1089,7 @@ async function testStationPoll() {
     }
     const busyMsg = type === 'http_interceptor'
         ? 'Parsing sample Weather Underground payload...'
-        : 'Polling LAN station...';
+        : (type === 'gill_ascii' ? 'Waiting for a stream frame...' : 'Polling LAN station...');
     resultDiv.innerHTML = `<div class="test-result" style="background: var(--color-bg)">${busyMsg}</div>`;
     try {
         const resp = await api('/test/station-poll', {
@@ -1113,6 +1139,7 @@ async function testStationPoll() {
         }
         const ageFn = window.formatObservationAge || (() => '');
         const isMQTT = type === 'mqtt';
+        const isGill = type === 'gill_ascii';
         const obsNote = result.observed_at
             ? (isMQTT
                 ? `broker arrival time ${result.observed_at} (${ageFn(result.observed_at)})`
@@ -1122,9 +1149,11 @@ async function testStationPoll() {
                 : 'no gateway time (readings will not upload until the gateway reports time)');
         const reachableNote = isMQTT
             ? 'Broker subscription OK'
-            : isDavis
-                ? `Station reachable · ${transmitters.length} transmitter record(s)`
-                : 'Gateway reachable';
+            : isGill
+                ? 'Stream connection OK'
+                : isDavis
+                    ? `Station reachable · ${transmitters.length} transmitter record(s)`
+                    : 'Gateway reachable';
         resultDiv.innerHTML = `
             <div class="test-result success">✓ ${reachableNote} · ${escapeHtml(obsNote)}</div>
             ${result.provider_meta?.raw

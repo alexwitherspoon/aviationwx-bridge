@@ -345,6 +345,14 @@ func (b *Bridge) initOrchestrator() error {
 	maxConcurrent := config.EffectiveMaxConcurrentUploads(global)
 	maxCaptures := config.EffectiveMaxConcurrentCaptures(global)
 
+	// Upload failures reach the core as error fingerprints so a silent
+	// failure (host-key mismatch, dead endpoint) shows up in the health
+	// report instead of only in logs nobody reads.
+	var onUploadError func(fingerprint, message string)
+	if b.apiReporter != nil {
+		onUploadError = b.apiReporter.NoteError
+	}
+
 	orch, err := scheduler.NewOrchestrator(scheduler.OrchestratorConfig{
 		QueueBasePath:         queuePath,
 		QueueMaxTotalMB:       100,
@@ -354,6 +362,7 @@ func (b *Bridge) initOrchestrator() error {
 		MaxConcurrentCaptures: maxCaptures,
 		ResourceLimiter:       b.resourceLimiter,
 		Logger:                b.log,
+		OnError:               onUploadError,
 	})
 	if err != nil {
 		return fmt.Errorf("create orchestrator: %w", err)

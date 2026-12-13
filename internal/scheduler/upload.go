@@ -47,6 +47,7 @@ type UploadWorker struct {
 	authBackoff        time.Duration // Backoff after auth failure
 	retryDelay         time.Duration // Delay before single retry
 	connectionInterval time.Duration // Minimum time between new connections (default: 2s)
+	noteError          func(fingerprint, message string)
 
 	// Statistics
 	uploadsTotal      int64
@@ -95,13 +96,14 @@ type uploadTask struct {
 // UploadWorkerConfig configures the upload worker
 // Note: Individual uploaders are set per-camera via AddQueue
 type UploadWorkerConfig struct {
-	MaxConcurrent           int           // Maximum concurrent uploads (default: 2)
-	CatchupThreshold        int           // Queue size to trigger LIFO mode (default: 20)
-	MinUploadInterval       time.Duration // Minimum time between uploads (default: 1 second)
-	AuthBackoff             time.Duration // Backoff after auth failure (default: 60 seconds)
-	RetryDelay              time.Duration // Delay before single retry (default: 5 seconds)
-	ConnectionInterval      time.Duration // Minimum time between new connections (default: 2 seconds)
-	ConnectionProbeInterval time.Duration // TestConnection interval when a camera queue is empty (0 = default 1h)
+	MaxConcurrent           int                               // Maximum concurrent uploads (default: 2)
+	CatchupThreshold        int                               // Queue size to trigger LIFO mode (default: 20)
+	MinUploadInterval       time.Duration                     // Minimum time between uploads (default: 1 second)
+	AuthBackoff             time.Duration                     // Backoff after auth failure (default: 60 seconds)
+	RetryDelay              time.Duration                     // Delay before single retry (default: 5 seconds)
+	ConnectionInterval      time.Duration                     // Minimum time between new connections (default: 2 seconds)
+	ConnectionProbeInterval time.Duration                     // TestConnection interval when a camera queue is empty (0 = default 1h)
+	NoteError               func(fingerprint, message string) // Optional: report failure fingerprints to the health reporter
 	Logger                  Logger
 }
 
@@ -164,6 +166,7 @@ func NewUploadWorker(cfg UploadWorkerConfig) *UploadWorker {
 		authBackoff:             authBackoff,
 		retryDelay:              retryDelay,
 		connectionInterval:      connectionInterval,
+		noteError:               cfg.NoteError,
 		connectionProbeInterval: probeInterval,
 		todayDate:               time.Now().Truncate(24 * time.Hour),
 		cameraFailures:          make(map[string]*uploadFailureState),
@@ -506,6 +509,10 @@ func (w *UploadWorker) probeConnections() {
 		w.logger.Warn("Upload connectivity probe failed",
 			"camera", cameraID,
 			"error", probeErr)
+		if w.noteError != nil {
+			class := upload.ClassifyUploadError(err)
+			w.noteError(upload.UploadFingerprint(class), fmt.Sprintf("camera %s probe: %s", cameraID, err))
+		}
 		return
 	}
 	if logRecover {
@@ -805,7 +812,7 @@ func (w *UploadWorker) uploadWithRetry(cameraID string, uploader upload.Client, 
 			"camera", cameraID,
 			"file_size_kb", len(imageData)/1024,
 			"max_time", maxUploadTime)
-		w.recordFailure(cameraID, fmt.Errorf("upload timeout after %v", maxUploadTime))
+		w.recordFailure(cameraID, fmt.Errorf("upload timeout after %v: %w", maxUploadTime, upload.ErrUploadDeadline))
 		return false
 	}
 }
@@ -878,18 +885,7 @@ func (w *UploadWorker) buildRemotePath(basePath, cameraID string, timestamp time
 }
 
 func (w *UploadWorker) isAuthError(err error) bool {
-	if err == nil {
-		return false
-	}
-
-	errStr := strings.ToLower(err.Error())
-	return strings.Contains(errStr, "auth") ||
-		strings.Contains(errStr, "401") ||
-		strings.Contains(errStr, "403") ||
-		strings.Contains(errStr, "login") ||
-		strings.Contains(errStr, "credential") ||
-		strings.Contains(errStr, "permission") ||
-		strings.Contains(errStr, "access denied")
+	return upload.IsAuthErrorMessage(err)
 }
 
 func (w *UploadWorker) handleAuthFailure(cameraID string) {
@@ -900,7 +896,13 @@ func (w *UploadWorker) handleAuthFailure(cameraID string) {
 	w.uploadsFailed++
 	w.lastFailureTime = time.Now()
 
+	// Same mid-upload removal case as recordFailure.
 	failState := w.cameraFailures[cameraID]
+	if failState == nil {
+		w.logger.Warn("Auth failure for removed camera, per-camera backoff skipped",
+			"camera", cameraID)
+		return
+	}
 	failState.lastAuthFailure = time.Now()
 	failState.backoffUntil = time.Now().Add(w.authBackoff)
 	failState.consecutiveFailures++
@@ -932,23 +934,33 @@ func (w *UploadWorker) recordSuccess() {
 
 func (w *UploadWorker) recordFailure(cameraID string, err error) {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 
 	w.uploadsFailed++
 	w.lastFailureTime = time.Now()
 	w.lastFailureReason = err.Error()
 
-	failState := w.cameraFailures[cameraID]
-	failState.lastFailure = time.Now()
-	failState.consecutiveFailures++
+	// A camera removed mid-upload has no failure state; the worker-level
+	// counters still count and the report below still fires.
+	if failState := w.cameraFailures[cameraID]; failState != nil {
+		failState.lastFailure = time.Now()
+		failState.consecutiveFailures++
 
-	// Exponential backoff for repeated failures (but less aggressive than auth)
-	if failState.consecutiveFailures > 3 {
-		backoffDuration := time.Duration(failState.consecutiveFailures*5) * time.Second
-		if backoffDuration > 30*time.Second {
-			backoffDuration = 30 * time.Second
+		// Exponential backoff for repeated failures (but less aggressive than auth)
+		if failState.consecutiveFailures > 3 {
+			backoffDuration := time.Duration(failState.consecutiveFailures*5) * time.Second
+			if backoffDuration > 30*time.Second {
+				backoffDuration = 30 * time.Second
+			}
+			failState.backoffUntil = time.Now().Add(backoffDuration)
 		}
-		failState.backoffUntil = time.Now().Add(backoffDuration)
+	}
+	w.mu.Unlock()
+
+	// Report outside the lock: the callback takes its own locks and, in
+	// production, is the health reporter.
+	if w.noteError != nil {
+		class := upload.ClassifyUploadError(err)
+		w.noteError(upload.UploadFingerprint(class), fmt.Sprintf("camera %s: %s", cameraID, err))
 	}
 }
 

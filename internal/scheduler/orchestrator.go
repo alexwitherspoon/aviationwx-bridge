@@ -368,6 +368,18 @@ func (o *Orchestrator) SetCameraUploader(cameraID string, uploader upload.Client
 	uw.SetUploader(cameraID, uploader)
 }
 
+// GetCameraUploadState returns the per-camera upload health view. Zero
+// state when the upload worker does not exist yet or the camera is unknown.
+func (o *Orchestrator) GetCameraUploadState(cameraID string) CameraUploadState {
+	o.mu.RLock()
+	uw := o.uploadWorker
+	o.mu.RUnlock()
+	if uw == nil {
+		return CameraUploadState{}
+	}
+	return uw.GetCameraUploadState(cameraID)
+}
+
 // SetBridgeTimezone updates the stored IANA timezone used when recreating authority (e.g. SNTP restart).
 func (o *Orchestrator) SetBridgeTimezone(tz string) {
 	o.mu.Lock()

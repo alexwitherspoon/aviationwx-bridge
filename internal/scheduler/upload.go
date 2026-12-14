@@ -88,6 +88,8 @@ type uploadFailureState struct {
 	backoffUntil        time.Time
 	addedAt             time.Time // When the camera was added (silence baseline if never attempted)
 	lastAttempt         time.Time // Zero if the camera has never made an upload attempt
+	lastFailureClass    string    // Stable class of the last failure (host_key_mismatch, auth_failed, ...)
+	lastFailureReason   string    // Truncated raw error; carries host-specific detail
 }
 
 // uploadTask represents a single upload job
@@ -326,6 +328,7 @@ func (w *UploadWorker) GetStats() UploadStats {
 		LastFailureReason:  w.lastFailureReason,
 		UploadRatePerMin:   uploadRate,
 		PerCameraFailures:  w.copyFailureStats(),
+		PerCameraUpload:    w.copyCameraStates(),
 		CurrentlyUploading: w.activeUploads > 0,
 		ActiveUploads:      w.activeUploads,
 		LastProbeTime:      w.lastProbeTime,
@@ -343,26 +346,81 @@ func (w *UploadWorker) copyFailureStats() map[string]int64 {
 	return copy
 }
 
+// truncateReason caps the per-camera failure reason shown in the console,
+// same cap as the reporter's message truncation.
+func truncateReason(s string) string {
+	runes := []rune(s)
+	if len(runes) <= 200 {
+		return s
+	}
+	return string(runes[:200])
+}
+
+// CameraUploadState is the per-camera view of upload health. Times are zero
+// when the event has not happened yet.
+type CameraUploadState struct {
+	LastAttempt       time.Time
+	LastFailure       time.Time
+	LastFailureClass  string
+	LastFailureReason string
+}
+
+// GetCameraUploadState returns the upload state for one camera. Zero state
+// when the camera is unknown or was removed.
+func (w *UploadWorker) GetCameraUploadState(cameraID string) CameraUploadState {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+
+	st := w.cameraFailures[cameraID]
+	if st == nil {
+		return CameraUploadState{}
+	}
+	return CameraUploadState{
+		LastAttempt:       st.lastAttempt,
+		LastFailure:       st.lastFailure,
+		LastFailureClass:  st.lastFailureClass,
+		LastFailureReason: st.lastFailureReason,
+	}
+}
+
+// copyCameraStates copies the per-camera upload state (caller must hold lock)
+func (w *UploadWorker) copyCameraStates() map[string]CameraUploadState {
+	copy := make(map[string]CameraUploadState, len(w.cameraFailures))
+	for id, st := range w.cameraFailures {
+		if st == nil {
+			continue
+		}
+		copy[id] = CameraUploadState{
+			LastAttempt:       st.lastAttempt,
+			LastFailure:       st.lastFailure,
+			LastFailureClass:  st.lastFailureClass,
+			LastFailureReason: st.lastFailureReason,
+		}
+	}
+	return copy
+}
+
 // UploadStats provides upload statistics
 type UploadStats struct {
-	UploadsTotal       int64            `json:"uploads_total"`
-	UploadsSuccess     int64            `json:"uploads_success"`
-	UploadsFailed      int64            `json:"uploads_failed"`
-	UploadsRetried     int64            `json:"uploads_retried"`
-	UploadsToday       int64            `json:"uploads_today"` // Successful uploads today (resets at midnight)
-	AuthFailures       int64            `json:"auth_failures"`
-	QueuedImages       int              `json:"queued_images"`
-	LastUploadTime     time.Time        `json:"last_upload_time"`
-	LastSuccessTime    time.Time        `json:"last_success_time"`
-	LastFailureTime    time.Time        `json:"last_failure_time"`
-	LastFailureReason  string           `json:"last_failure_reason"`
-	UploadRatePerMin   float64          `json:"upload_rate_per_min"`
-	PerCameraFailures  map[string]int64 `json:"per_camera_failures"` // Track failures per camera
-	CurrentlyUploading bool             `json:"currently_uploading"`
-	ActiveUploads      int              `json:"active_uploads"` // Number of concurrent uploads in progress
-	LastProbeTime      time.Time        `json:"last_probe_time,omitempty"`
-	LastProbeOK        bool             `json:"last_probe_ok"`
-	LastProbeError     string           `json:"last_probe_error,omitempty"`
+	UploadsTotal       int64                        `json:"uploads_total"`
+	UploadsSuccess     int64                        `json:"uploads_success"`
+	UploadsFailed      int64                        `json:"uploads_failed"`
+	UploadsRetried     int64                        `json:"uploads_retried"`
+	UploadsToday       int64                        `json:"uploads_today"` // Successful uploads today (resets at midnight)
+	AuthFailures       int64                        `json:"auth_failures"`
+	QueuedImages       int                          `json:"queued_images"`
+	LastUploadTime     time.Time                    `json:"last_upload_time"`
+	LastSuccessTime    time.Time                    `json:"last_success_time"`
+	LastFailureTime    time.Time                    `json:"last_failure_time"`
+	LastFailureReason  string                       `json:"last_failure_reason"`
+	UploadRatePerMin   float64                      `json:"upload_rate_per_min"`
+	PerCameraFailures  map[string]int64             `json:"per_camera_failures"` // Track failures per camera
+	PerCameraUpload    map[string]CameraUploadState `json:"per_camera_upload"`   // Per-camera attempt and failure state
+	CurrentlyUploading bool                         `json:"currently_uploading"`
+	ActiveUploads      int                          `json:"active_uploads"` // Number of concurrent uploads in progress
+	LastProbeTime      time.Time                    `json:"last_probe_time,omitempty"`
+	LastProbeOK        bool                         `json:"last_probe_ok"`
+	LastProbeError     string                       `json:"last_probe_error,omitempty"`
 }
 
 func (w *UploadWorker) run() {
@@ -563,6 +621,10 @@ func (w *UploadWorker) probeConnections() {
 	w.connectionMutex.Unlock()
 
 	err := uploader.TestConnection()
+	class := ""
+	if err != nil {
+		class = upload.ClassifyUploadError(err)
+	}
 
 	w.mu.Lock()
 	hadFailedProbe := !w.lastProbeOK && !w.lastProbeTime.IsZero()
@@ -572,6 +634,13 @@ func (w *UploadWorker) probeConnections() {
 	if err != nil {
 		probeErr = err.Error()
 		w.lastProbeError = probeErr
+		// The console reads per-camera state; the worker-global probe
+		// fields above only remember the last camera probed.
+		if fs := w.cameraFailures[cameraID]; fs != nil {
+			fs.lastFailure = time.Now()
+			fs.lastFailureClass = class
+			fs.lastFailureReason = truncateReason(probeErr)
+		}
 	} else {
 		w.lastProbeError = ""
 	}
@@ -584,7 +653,6 @@ func (w *UploadWorker) probeConnections() {
 			"camera", cameraID,
 			"error", probeErr)
 		if w.noteError != nil {
-			class := upload.ClassifyUploadError(err)
 			w.noteError(upload.UploadFingerprint(class), fmt.Sprintf("camera %s probe: %s", cameraID, err))
 		}
 		return
@@ -1011,6 +1079,8 @@ func (w *UploadWorker) recordSuccess() {
 }
 
 func (w *UploadWorker) recordFailure(cameraID string, err error) {
+	class := upload.ClassifyUploadError(err)
+
 	w.mu.Lock()
 
 	w.uploadsFailed++
@@ -1021,6 +1091,8 @@ func (w *UploadWorker) recordFailure(cameraID string, err error) {
 	// counters still count and the report below still fires.
 	if failState := w.cameraFailures[cameraID]; failState != nil {
 		failState.lastFailure = time.Now()
+		failState.lastFailureClass = class
+		failState.lastFailureReason = truncateReason(err.Error())
 		failState.consecutiveFailures++
 
 		// Exponential backoff for repeated failures (but less aggressive than auth)
@@ -1037,7 +1109,6 @@ func (w *UploadWorker) recordFailure(cameraID string, err error) {
 	// Report outside the lock: the callback takes its own locks and, in
 	// production, is the health reporter.
 	if w.noteError != nil {
-		class := upload.ClassifyUploadError(err)
 		w.noteError(upload.UploadFingerprint(class), fmt.Sprintf("camera %s: %s", cameraID, err))
 	}
 }

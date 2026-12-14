@@ -678,6 +678,21 @@ func (b *Bridge) getWorkerStatus(cameraID string) map[string]interface{} {
 		result["worker_last_attempt"] = status.LastAttempt.Format(time.RFC3339)
 	}
 
+	// Per-camera upload health from the orchestrator's upload worker. The
+	// class and reason steer the operator: "host_key_mismatch" with the
+	// host named, not "upload failed".
+	if b.orchestrator != nil {
+		us := b.orchestrator.GetCameraUploadState(cameraID)
+		if !us.LastAttempt.IsZero() {
+			result["worker_last_upload_attempt"] = us.LastAttempt.Format(time.RFC3339)
+		}
+		if !us.LastFailure.IsZero() {
+			result["worker_last_upload_failure"] = us.LastFailure.Format(time.RFC3339)
+			result["worker_last_upload_failure_class"] = us.LastFailureClass
+			result["worker_last_upload_failure_reason"] = us.LastFailureReason
+		}
+	}
+
 	return result
 }
 

@@ -39,6 +39,19 @@ func (n *noteCapture) find(fingerprint string) (int, string) {
 	return -1, ""
 }
 
+// count returns how many times a fingerprint was reported.
+func (n *noteCapture) count(fingerprint string) int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	c := 0
+	for _, fp := range n.fingerprints {
+		if fp == fingerprint {
+			c++
+		}
+	}
+	return c
+}
+
 func TestRecordFailureReportsFingerprint(t *testing.T) {
 	tests := []struct {
 		name string

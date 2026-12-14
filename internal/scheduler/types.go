@@ -12,6 +12,9 @@ type CameraConfig struct {
 	RemotePath     string
 	Enabled        bool
 	ImageProcessor *image.Processor // Optional image processor for resize/quality
+	// NoAttemptThreshold is the per-camera staleness window for the
+	// no-attempt detector (same formula as /readyz). 0 = worker default.
+	NoAttemptThreshold time.Duration
 }
 
 // CameraState tracks the state of a single camera

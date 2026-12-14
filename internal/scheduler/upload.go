@@ -73,6 +73,11 @@ type UploadWorker struct {
 	lastProbeTime           time.Time
 	lastProbeOK             bool
 	lastProbeError          string
+
+	// No-attempt detector: a camera silent longer than its threshold reports
+	// upload.no_attempts. 0 interval = detector disabled.
+	noAttemptCheckInterval time.Duration
+	noAttemptThreshold     time.Duration
 }
 
 // uploadFailureState tracks failures for a single camera
@@ -81,6 +86,8 @@ type uploadFailureState struct {
 	lastFailure         time.Time
 	lastAuthFailure     time.Time
 	backoffUntil        time.Time
+	addedAt             time.Time // When the camera was added (silence baseline if never attempted)
+	lastAttempt         time.Time // Zero if the camera has never made an upload attempt
 }
 
 // uploadTask represents a single upload job
@@ -103,6 +110,8 @@ type UploadWorkerConfig struct {
 	RetryDelay              time.Duration                     // Delay before single retry (default: 5 seconds)
 	ConnectionInterval      time.Duration                     // Minimum time between new connections (default: 2 seconds)
 	ConnectionProbeInterval time.Duration                     // TestConnection interval when a camera queue is empty (0 = default 1h)
+	NoAttemptCheckInterval  time.Duration                     // Period for the no-attempt silence check (0 = disabled)
+	NoAttemptThreshold      time.Duration                     // Default silence threshold when a camera sets none (0 = 15m)
 	NoteError               func(fingerprint, message string) // Optional: report failure fingerprints to the health reporter
 	Logger                  Logger
 }
@@ -147,6 +156,12 @@ func NewUploadWorker(cfg UploadWorkerConfig) *UploadWorker {
 		probeInterval = time.Hour
 	}
 
+	noAttemptInterval := cfg.NoAttemptCheckInterval // 0 = detector disabled
+	noAttemptThreshold := cfg.NoAttemptThreshold
+	if noAttemptThreshold <= 0 {
+		noAttemptThreshold = 15 * time.Minute
+	}
+
 	logger := cfg.Logger
 	if logger == nil {
 		logger = &defaultLogger{}
@@ -168,6 +183,8 @@ func NewUploadWorker(cfg UploadWorkerConfig) *UploadWorker {
 		connectionInterval:      connectionInterval,
 		noteError:               cfg.NoteError,
 		connectionProbeInterval: probeInterval,
+		noAttemptCheckInterval:  noAttemptInterval,
+		noAttemptThreshold:      noAttemptThreshold,
 		todayDate:               time.Now().Truncate(24 * time.Hour),
 		cameraFailures:          make(map[string]*uploadFailureState),
 		fileReadFailures:        make(map[string]int),
@@ -244,7 +261,7 @@ func (w *UploadWorker) AddQueue(cameraID string, q *queue.Queue, config CameraCo
 	w.configs[cameraID] = config
 	w.uploaders[cameraID] = uploader
 	w.queueOrder = append(w.queueOrder, cameraID)
-	w.cameraFailures[cameraID] = &uploadFailureState{}
+	w.cameraFailures[cameraID] = &uploadFailureState{addedAt: time.Now()}
 }
 
 // RemoveQueue removes a camera queue from the upload worker
@@ -412,6 +429,14 @@ func (w *UploadWorker) run() {
 		probeC = probeTicker.C
 	}
 
+	var noAttemptTicker *time.Ticker
+	var noAttemptC <-chan time.Time
+	if w.noAttemptCheckInterval > 0 {
+		noAttemptTicker = time.NewTicker(w.noAttemptCheckInterval)
+		defer noAttemptTicker.Stop()
+		noAttemptC = noAttemptTicker.C
+	}
+
 	for {
 		select {
 		case <-w.ctx.Done():
@@ -429,6 +454,55 @@ func (w *UploadWorker) run() {
 
 		case <-probeC:
 			w.probeConnections()
+
+		case <-noAttemptC:
+			w.checkNoAttempts()
+		}
+	}
+}
+
+// cameraNoAttempts reports whether an enabled camera has gone silent: no
+// upload attempt within threshold of the last attempt, or, for a camera that
+// never attempted, within threshold of when it was added. Same shape as the
+// readyz staleness rule (age since last success, since start if none).
+func cameraNoAttempts(st *uploadFailureState, now time.Time, threshold time.Duration) bool {
+	since := st.addedAt
+	if st.lastAttempt.After(since) {
+		since = st.lastAttempt
+	}
+	if since.IsZero() {
+		return false
+	}
+	return now.Sub(since) > threshold
+}
+
+// checkNoAttempts reports enabled cameras with no upload attempt within their
+// staleness threshold. A dead pipeline has no other signal: the retry code
+// never gives up, so worker or queue death shows up as silence rather than
+// as a repeating error. The fingerprint is per camera: when the shared
+// backend dies, which cameras are silent is the whole signal.
+func (w *UploadWorker) checkNoAttempts() {
+	w.mu.RLock()
+	now := time.Now()
+	var silent []string
+	for id, st := range w.cameraFailures {
+		if st == nil || !w.configs[id].Enabled {
+			continue
+		}
+		threshold := w.noAttemptThreshold
+		if w.configs[id].NoAttemptThreshold > 0 {
+			threshold = w.configs[id].NoAttemptThreshold
+		}
+		if cameraNoAttempts(st, now, threshold) {
+			silent = append(silent, id)
+		}
+	}
+	w.mu.RUnlock()
+
+	// Report outside the lock, as recordFailure does.
+	for _, id := range silent {
+		if w.noteError != nil {
+			w.noteError("upload.no_attempts:"+id, fmt.Sprintf("camera %s: no upload attempt within staleness threshold", id))
 		}
 	}
 }
@@ -676,8 +750,12 @@ func (w *UploadWorker) scheduleUploads(workChan chan<- uploadTask) {
 
 func (w *UploadWorker) uploadWithRetry(cameraID string, uploader upload.Client, img *queue.QueuedImage, remotePath string) bool {
 	w.mu.Lock()
+	now := time.Now()
 	w.uploadsTotal++
-	w.lastUploadTime = time.Now()
+	w.lastUploadTime = now
+	if st := w.cameraFailures[cameraID]; st != nil {
+		st.lastAttempt = now
+	}
 	w.mu.Unlock()
 
 	// Connection rate limiting: only one new connection at a time

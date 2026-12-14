@@ -354,15 +354,17 @@ func (b *Bridge) initOrchestrator() error {
 	}
 
 	orch, err := scheduler.NewOrchestrator(scheduler.OrchestratorConfig{
-		QueueBasePath:         queuePath,
-		QueueMaxTotalMB:       100,
-		QueueMaxHeapMB:        400,
-		Timezone:              global.Timezone,
-		MaxConcurrentUploads:  maxConcurrent,
-		MaxConcurrentCaptures: maxCaptures,
-		ResourceLimiter:       b.resourceLimiter,
-		Logger:                b.log,
-		OnError:               onUploadError,
+		QueueBasePath:          queuePath,
+		QueueMaxTotalMB:        100,
+		QueueMaxHeapMB:         400,
+		Timezone:               global.Timezone,
+		MaxConcurrentUploads:   maxConcurrent,
+		MaxConcurrentCaptures:  maxCaptures,
+		NoAttemptCheckInterval: time.Minute,
+		NoAttemptThreshold:     readyzMinStale(),
+		ResourceLimiter:        b.resourceLimiter,
+		Logger:                 b.log,
+		OnError:                onUploadError,
 	})
 	if err != nil {
 		return fmt.Errorf("create orchestrator: %w", err)
@@ -604,8 +606,10 @@ func (b *Bridge) addCamera(camConfig config.Camera) error {
 	}
 
 	schedConfig := scheduler.CameraConfig{
-		RemotePath:     remotePath,
-		ImageProcessor: imgProcessor,
+		RemotePath:         remotePath,
+		Enabled:            camConfig.Enabled,
+		ImageProcessor:     imgProcessor,
+		NoAttemptThreshold: cameraStaleThreshold(cameraCaptureInterval(camConfig)),
 	}
 
 	// Get capture interval

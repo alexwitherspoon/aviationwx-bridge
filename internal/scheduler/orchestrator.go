@@ -50,11 +50,13 @@ type OrchestratorConfig struct {
 	Timezone string // IANA timezone, e.g., "America/Los_Angeles"
 
 	// Upload settings
-	MinUploadInterval     time.Duration                     // Default: 1 second
-	AuthBackoffSecs       int                               // Default: 60
-	MaxConcurrentUploads  int                               // Default: 2 (conservative for slow networks)
-	MaxConcurrentCaptures int                               // Default: 1; global limit on simultaneous capture jobs
-	OnError               func(fingerprint, message string) // Optional: forward upload failure fingerprints to the health reporter
+	MinUploadInterval      time.Duration                     // Default: 1 second
+	AuthBackoffSecs        int                               // Default: 60
+	MaxConcurrentUploads   int                               // Default: 2 (conservative for slow networks)
+	MaxConcurrentCaptures  int                               // Default: 1; global limit on simultaneous capture jobs
+	NoAttemptCheckInterval time.Duration                     // Period for the upload no-attempt silence check (0 = disabled)
+	NoAttemptThreshold     time.Duration                     // Default silence threshold when a camera sets none (0 = 15m)
+	OnError                func(fingerprint, message string) // Optional: forward upload failure fingerprints to the health reporter
 
 	// Resource management
 	ResourceLimiter *resource.Limiter // Optional: limits concurrent CPU-intensive work
@@ -205,6 +207,8 @@ func (o *Orchestrator) AddCamera(cam camera.Camera, config CameraConfig, interva
 			MaxConcurrent:     maxConcurrent,
 			// Hourly SFTP probe per camera when that camera's queue is empty.
 			ConnectionProbeInterval: time.Hour,
+			NoAttemptCheckInterval:  o.config.NoAttemptCheckInterval,
+			NoAttemptThreshold:      o.config.NoAttemptThreshold,
 			NoteError:               o.config.OnError,
 			Logger:                  o.logger,
 		}

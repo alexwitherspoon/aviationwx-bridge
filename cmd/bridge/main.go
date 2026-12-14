@@ -334,6 +334,29 @@ func main() {
 	log.Info("Goodbye!")
 }
 
+// orchConfig builds the scheduler orchestrator config for the bridge.
+// The detector fields are load-bearing: NoAttemptCheckInterval of 0
+// silently disables the no-attempt detector, so a test pins this
+// function's output.
+func orchConfig(queuePath string, global config.GlobalSettings, onUploadError func(fingerprint, message string), limiter *resource.Limiter, log *logger.Logger) scheduler.OrchestratorConfig {
+	maxConcurrent := config.EffectiveMaxConcurrentUploads(global)
+	maxCaptures := config.EffectiveMaxConcurrentCaptures(global)
+
+	return scheduler.OrchestratorConfig{
+		QueueBasePath:          queuePath,
+		QueueMaxTotalMB:        100,
+		QueueMaxHeapMB:         400,
+		Timezone:               global.Timezone,
+		MaxConcurrentUploads:   maxConcurrent,
+		MaxConcurrentCaptures:  maxCaptures,
+		NoAttemptCheckInterval: time.Minute,
+		NoAttemptThreshold:     readyzMinStale(),
+		ResourceLimiter:        limiter,
+		Logger:                 log,
+		OnError:                onUploadError,
+	}
+}
+
 // initOrchestrator initializes the orchestrator and adds cameras
 func (b *Bridge) initOrchestrator() error {
 	queuePath := os.Getenv("AVIATIONWX_QUEUE_PATH")
@@ -342,8 +365,6 @@ func (b *Bridge) initOrchestrator() error {
 	}
 
 	global := b.configService.GetGlobal()
-	maxConcurrent := config.EffectiveMaxConcurrentUploads(global)
-	maxCaptures := config.EffectiveMaxConcurrentCaptures(global)
 
 	// Upload failures reach the core as error fingerprints so a silent
 	// failure (host-key mismatch, dead endpoint) shows up in the health
@@ -353,19 +374,7 @@ func (b *Bridge) initOrchestrator() error {
 		onUploadError = b.apiReporter.NoteError
 	}
 
-	orch, err := scheduler.NewOrchestrator(scheduler.OrchestratorConfig{
-		QueueBasePath:          queuePath,
-		QueueMaxTotalMB:        100,
-		QueueMaxHeapMB:         400,
-		Timezone:               global.Timezone,
-		MaxConcurrentUploads:   maxConcurrent,
-		MaxConcurrentCaptures:  maxCaptures,
-		NoAttemptCheckInterval: time.Minute,
-		NoAttemptThreshold:     readyzMinStale(),
-		ResourceLimiter:        b.resourceLimiter,
-		Logger:                 b.log,
-		OnError:                onUploadError,
-	})
+	orch, err := scheduler.NewOrchestrator(orchConfig(queuePath, global, onUploadError, b.resourceLimiter, b.log))
 	if err != nil {
 		return fmt.Errorf("create orchestrator: %w", err)
 	}

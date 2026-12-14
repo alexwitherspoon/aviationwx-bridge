@@ -365,6 +365,16 @@ type CameraUploadState struct {
 	LastFailureReason string
 }
 
+// snapshot copies the observable upload state (caller must hold lock)
+func (st *uploadFailureState) snapshot() CameraUploadState {
+	return CameraUploadState{
+		LastAttempt:       st.lastAttempt,
+		LastFailure:       st.lastFailure,
+		LastFailureClass:  st.lastFailureClass,
+		LastFailureReason: st.lastFailureReason,
+	}
+}
+
 // GetCameraUploadState returns the upload state for one camera. Zero state
 // when the camera is unknown or was removed.
 func (w *UploadWorker) GetCameraUploadState(cameraID string) CameraUploadState {
@@ -375,12 +385,7 @@ func (w *UploadWorker) GetCameraUploadState(cameraID string) CameraUploadState {
 	if st == nil {
 		return CameraUploadState{}
 	}
-	return CameraUploadState{
-		LastAttempt:       st.lastAttempt,
-		LastFailure:       st.lastFailure,
-		LastFailureClass:  st.lastFailureClass,
-		LastFailureReason: st.lastFailureReason,
-	}
+	return st.snapshot()
 }
 
 // copyCameraStates copies the per-camera upload state (caller must hold lock)
@@ -390,12 +395,7 @@ func (w *UploadWorker) copyCameraStates() map[string]CameraUploadState {
 		if st == nil {
 			continue
 		}
-		copy[id] = CameraUploadState{
-			LastAttempt:       st.lastAttempt,
-			LastFailure:       st.lastFailure,
-			LastFailureClass:  st.lastFailureClass,
-			LastFailureReason: st.lastFailureReason,
-		}
+		copy[id] = st.snapshot()
 	}
 	return copy
 }
@@ -542,7 +542,11 @@ func cameraNoAttempts(st *uploadFailureState, now time.Time, threshold time.Dura
 func (w *UploadWorker) checkNoAttempts() {
 	w.mu.RLock()
 	now := time.Now()
-	var silent []string
+	type silentCamera struct {
+		id        string
+		threshold time.Duration
+	}
+	var silent []silentCamera
 	for id, st := range w.cameraFailures {
 		if st == nil || !w.configs[id].Enabled {
 			continue
@@ -552,15 +556,16 @@ func (w *UploadWorker) checkNoAttempts() {
 			threshold = w.configs[id].NoAttemptThreshold
 		}
 		if cameraNoAttempts(st, now, threshold) {
-			silent = append(silent, id)
+			silent = append(silent, silentCamera{id, threshold})
 		}
 	}
 	w.mu.RUnlock()
 
-	// Report outside the lock, as recordFailure does.
-	for _, id := range silent {
+	// Report outside the lock, as recordFailure does. The threshold rides
+	// in the message so an operator sees the window, not just the fact.
+	for _, sc := range silent {
 		if w.noteError != nil {
-			w.noteError("upload.no_attempts:"+id, fmt.Sprintf("camera %s: no upload attempt within staleness threshold", id))
+			w.noteError("upload.no_attempts:"+sc.id, fmt.Sprintf("camera %s: no upload attempt within %v", sc.id, sc.threshold))
 		}
 	}
 }

@@ -334,6 +334,29 @@ func main() {
 	log.Info("Goodbye!")
 }
 
+// orchConfig builds the scheduler orchestrator config for the bridge.
+// The detector fields are load-bearing: NoAttemptCheckInterval of 0
+// silently disables the no-attempt detector, so a test pins this
+// function's output.
+func orchConfig(queuePath string, global config.GlobalSettings, onUploadError func(fingerprint, message string), limiter *resource.Limiter, log *logger.Logger) scheduler.OrchestratorConfig {
+	maxConcurrent := config.EffectiveMaxConcurrentUploads(global)
+	maxCaptures := config.EffectiveMaxConcurrentCaptures(global)
+
+	return scheduler.OrchestratorConfig{
+		QueueBasePath:          queuePath,
+		QueueMaxTotalMB:        100,
+		QueueMaxHeapMB:         400,
+		Timezone:               global.Timezone,
+		MaxConcurrentUploads:   maxConcurrent,
+		MaxConcurrentCaptures:  maxCaptures,
+		NoAttemptCheckInterval: time.Minute,
+		NoAttemptThreshold:     readyzMinStale(),
+		ResourceLimiter:        limiter,
+		Logger:                 log,
+		OnError:                onUploadError,
+	}
+}
+
 // initOrchestrator initializes the orchestrator and adds cameras
 func (b *Bridge) initOrchestrator() error {
 	queuePath := os.Getenv("AVIATIONWX_QUEUE_PATH")
@@ -342,19 +365,16 @@ func (b *Bridge) initOrchestrator() error {
 	}
 
 	global := b.configService.GetGlobal()
-	maxConcurrent := config.EffectiveMaxConcurrentUploads(global)
-	maxCaptures := config.EffectiveMaxConcurrentCaptures(global)
 
-	orch, err := scheduler.NewOrchestrator(scheduler.OrchestratorConfig{
-		QueueBasePath:         queuePath,
-		QueueMaxTotalMB:       100,
-		QueueMaxHeapMB:        400,
-		Timezone:              global.Timezone,
-		MaxConcurrentUploads:  maxConcurrent,
-		MaxConcurrentCaptures: maxCaptures,
-		ResourceLimiter:       b.resourceLimiter,
-		Logger:                b.log,
-	})
+	// Upload failures reach the core as error fingerprints so a silent
+	// failure (host-key mismatch, dead endpoint) shows up in the health
+	// report instead of only in logs nobody reads.
+	var onUploadError func(fingerprint, message string)
+	if b.apiReporter != nil {
+		onUploadError = b.apiReporter.NoteError
+	}
+
+	orch, err := scheduler.NewOrchestrator(orchConfig(queuePath, global, onUploadError, b.resourceLimiter, b.log))
 	if err != nil {
 		return fmt.Errorf("create orchestrator: %w", err)
 	}
@@ -595,8 +615,10 @@ func (b *Bridge) addCamera(camConfig config.Camera) error {
 	}
 
 	schedConfig := scheduler.CameraConfig{
-		RemotePath:     remotePath,
-		ImageProcessor: imgProcessor,
+		RemotePath:         remotePath,
+		Enabled:            camConfig.Enabled,
+		ImageProcessor:     imgProcessor,
+		NoAttemptThreshold: cameraStaleThreshold(cameraCaptureInterval(camConfig)),
 	}
 
 	// Get capture interval
@@ -663,6 +685,21 @@ func (b *Bridge) getWorkerStatus(cameraID string) map[string]interface{} {
 
 	if !status.LastAttempt.IsZero() {
 		result["worker_last_attempt"] = status.LastAttempt.Format(time.RFC3339)
+	}
+
+	// Per-camera upload health from the orchestrator's upload worker. The
+	// class and reason steer the operator: "host_key_mismatch" with the
+	// host named, not "upload failed".
+	if b.orchestrator != nil {
+		us := b.orchestrator.GetCameraUploadState(cameraID)
+		if !us.LastAttempt.IsZero() {
+			result["worker_last_upload_attempt"] = us.LastAttempt.Format(time.RFC3339)
+		}
+		if !us.LastFailure.IsZero() {
+			result["worker_last_upload_failure"] = us.LastFailure.Format(time.RFC3339)
+			result["worker_last_upload_failure_class"] = us.LastFailureClass
+			result["worker_last_upload_failure_reason"] = us.LastFailureReason
+		}
 	}
 
 	return result

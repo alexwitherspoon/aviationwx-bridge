@@ -1397,6 +1397,21 @@ function updateCameraList() {
     startSmoothImageRefresh();
 }
 
+// Maps the stable upload failure classes from the bridge upload worker to
+// labels that steer an operator toward the fix.
+function uploadClassLabel(cls) {
+    switch (cls) {
+        case 'host_key_mismatch':
+            return 'Host key mismatch (check upload roster)';
+        case 'auth_failed':
+            return 'Auth failed (check upload credentials)';
+        case 'timeout':
+            return 'Upload timeout';
+        default:
+            return 'Upload failure';
+    }
+}
+
 function buildCameraCardDetails(cam) {
     let captureStatusText = '';
     if (cam.worker_running && status && status.orchestrator) {
@@ -1416,8 +1431,48 @@ function buildCameraCardDetails(cam) {
     if (status?.orchestrator?.upload_stats?.currently_uploading) {
         uploadStatusText = '<span class="status-active">🔴 Uploading</span>';
     }
+    let uploadAttemptText = '';
+    if (cam.worker_last_upload_attempt) {
+        const attempt = new Date(cam.worker_last_upload_attempt);
+        if (!isNaN(attempt)) {
+            const secondsAgo = Math.max(0, Math.floor((Date.now() - attempt) / 1000));
+            uploadAttemptText = `
+                <div class="detail-row">
+                    <span class="label">Last Upload Attempt</span>
+                    <span class="value">${secondsAgo}s ago</span>
+                </div>
+            `;
+        }
+    }
     let uploadFailureText = '';
-    if (status?.orchestrator?.upload_stats) {
+    if (cam.worker_last_upload_failure_class) {
+        // Per-camera upload state from the worker: the class steers the
+        // operator, the reason carries the host-specific detail.
+        const perCamReason = cam.worker_last_upload_failure_reason || '';
+        const perCamFailures = status?.orchestrator?.upload_stats?.per_camera_failures?.[cam.id] || 0;
+        uploadFailureText = `
+            <div class="detail-row error">
+                <span class="label">Upload Failure</span>
+                <span class="value">${escapeHtml(uploadClassLabel(cam.worker_last_upload_failure_class))}</span>
+            </div>
+        `;
+        if (perCamFailures > 0) {
+            uploadFailureText += `
+                <div class="detail-row error">
+                    <span class="label">Consecutive Failures</span>
+                    <span class="value">${perCamFailures}</span>
+                </div>
+            `;
+        }
+        if (perCamReason) {
+            uploadFailureText += `
+                <div class="detail-row error">
+                    <span class="label">Last Error</span>
+                    <span class="value">${escapeHtml(perCamReason.substring(0, 50))}</span>
+                </div>
+            `;
+        }
+    } else if (status?.orchestrator?.upload_stats) {
         const failures = status.orchestrator.upload_stats.per_camera_failures?.[cam.id] || 0;
         const lastReason = status.orchestrator.upload_stats.last_failure_reason;
         if (failures > 0) {
@@ -1502,6 +1557,7 @@ function buildCameraCardDetails(cam) {
             <span class="value">${cam.upload?.host || 'upload.aviationwx.org'}</span>
         </div>
         ${captureErrorText}
+        ${uploadAttemptText}
         ${uploadFailureText}
         <div class="queue-health">
             <div class="queue-health-label">

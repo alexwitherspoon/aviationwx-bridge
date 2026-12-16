@@ -210,14 +210,6 @@ jobs:
             docker pull ghcr.io/alexwitherspoon/aviationwx-org-bridge:${{ steps.version.outputs.VERSION_NUM }}
             ```
             
-            ### Migration (from aviationwx-bridge or aviationwx.org-bridge image)
-            
-            If you previously used `ghcr.io/alexwitherspoon/aviationwx.org-bridge`, switch to `ghcr.io/alexwitherspoon/aviationwx-org-bridge`. GHCR does not redirect.
-            
-            **Supervised install:** Re-run the install script above (idempotent; preserves config).
-            
-            **Docker:** Stop and remove the old container, then pull and run from `ghcr.io/alexwitherspoon/aviationwx-org-bridge` (see Installation).
-            
             ### Docker Images
             
             Available at `ghcr.io/alexwitherspoon/aviationwx-org-bridge`:

@@ -160,7 +160,7 @@ func TestProbeFailureReportsFingerprint(t *testing.T) {
 	}
 
 	hostKeyErr := errors.New("ssh host key mismatch for upload.aviationwx.org:2222 (got SHA256:a, want SHA256:b)")
-	worker.AddQueue("cam1", q, CameraConfig{ID: "cam1", RemotePath: "test/cam1", Enabled: true}, &mockUploader{err: hostKeyErr})
+	worker.AddQueue("cam1", q, CameraConfig{ID: "cam1", RemotePath: "test/cam1"}, &mockUploader{err: hostKeyErr})
 	worker.Start()
 	defer worker.Stop()
 

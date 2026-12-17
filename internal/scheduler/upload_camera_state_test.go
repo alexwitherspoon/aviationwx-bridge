@@ -40,7 +40,7 @@ func newTestQueue(t *testing.T, cameraID string) *queue.Queue {
 func TestGetCameraUploadState(t *testing.T) {
 	q := newTestQueue(t, "cam1")
 	w := NewUploadWorker(UploadWorkerConfig{})
-	w.AddQueue("cam1", q, CameraConfig{ID: "cam1", RemotePath: "test/cam1", Enabled: true}, &mockUploader{})
+	w.AddQueue("cam1", q, CameraConfig{ID: "cam1", RemotePath: "test/cam1"}, &mockUploader{})
 
 	// A fresh camera has zero state and the getter does not panic.
 	if st := w.GetCameraUploadState("cam1"); st != (CameraUploadState{}) {
@@ -96,7 +96,7 @@ func TestProbeFailureRecordsCameraState(t *testing.T) {
 		MinUploadInterval:       10 * time.Millisecond,
 		ConnectionProbeInterval: 50 * time.Millisecond,
 	})
-	worker.AddQueue("cam1", q, CameraConfig{ID: "cam1", RemotePath: "test/cam1", Enabled: true}, &mockUploader{err: hostKeyErr})
+	worker.AddQueue("cam1", q, CameraConfig{ID: "cam1", RemotePath: "test/cam1"}, &mockUploader{err: hostKeyErr})
 	worker.Start()
 	defer worker.Stop()
 
@@ -136,7 +136,7 @@ func TestOrchestratorGetCameraUploadState(t *testing.T) {
 func TestGetCameraUploadStateAuthFailure(t *testing.T) {
 	q := newTestQueue(t, "cam1")
 	w := NewUploadWorker(UploadWorkerConfig{})
-	w.AddQueue("cam1", q, CameraConfig{ID: "cam1", RemotePath: "test/cam1", Enabled: true}, &mockUploader{})
+	w.AddQueue("cam1", q, CameraConfig{ID: "cam1", RemotePath: "test/cam1"}, &mockUploader{})
 
 	w.recordFailure("cam1", errors.New("ssh: unable to authenticate, no successful auth method was used"))
 	w.handleAuthFailure("cam1")
@@ -171,8 +171,8 @@ func TestProbeFailureStatePerCameraIsolation(t *testing.T) {
 	})
 	authErr := errors.New("ssh: unable to authenticate, no successful auth method was used")
 	hostKeyErr := errors.New("ssh host key mismatch for upload.aviationwx.org:2222 (got SHA256:a, want SHA256:b)")
-	worker.AddQueue("cam1", q1, CameraConfig{ID: "cam1", RemotePath: "test/cam1", Enabled: true}, &mockUploader{err: authErr})
-	worker.AddQueue("cam2", q2, CameraConfig{ID: "cam2", RemotePath: "test/cam2", Enabled: true}, &mockUploader{err: hostKeyErr})
+	worker.AddQueue("cam1", q1, CameraConfig{ID: "cam1", RemotePath: "test/cam1"}, &mockUploader{err: authErr})
+	worker.AddQueue("cam2", q2, CameraConfig{ID: "cam2", RemotePath: "test/cam2"}, &mockUploader{err: hostKeyErr})
 	worker.Start()
 	defer worker.Stop()
 
@@ -196,7 +196,7 @@ func TestProbeFailureStatePerCameraIsolation(t *testing.T) {
 func TestSuccessDoesNotClearFailureState(t *testing.T) {
 	q := newTestQueue(t, "cam1")
 	w := NewUploadWorker(UploadWorkerConfig{})
-	w.AddQueue("cam1", q, CameraConfig{ID: "cam1", RemotePath: "test/cam1", Enabled: true}, &mockUploader{})
+	w.AddQueue("cam1", q, CameraConfig{ID: "cam1", RemotePath: "test/cam1"}, &mockUploader{})
 
 	w.recordFailure("cam1", errors.New("ssh host key mismatch for upload.aviationwx.org:2222"))
 	w.recordSuccess()

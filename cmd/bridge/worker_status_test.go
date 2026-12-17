@@ -46,7 +46,7 @@ func TestGetWorkerStatusUploadFields(t *testing.T) {
 	upErr := errors.New("connection reset by peer")
 	if err := orch.AddCamera(
 		&testStatusCamera{id: "cam1", data: bytes.Repeat([]byte("0"), 100)},
-		scheduler.CameraConfig{ID: "cam1", RemotePath: "test/cam1", Enabled: true},
+		scheduler.CameraConfig{ID: "cam1", RemotePath: "test/cam1"},
 		1,
 		&testStatusUploader{err: upErr},
 		nil,

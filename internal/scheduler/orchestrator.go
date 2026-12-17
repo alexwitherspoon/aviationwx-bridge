@@ -54,9 +54,8 @@ type OrchestratorConfig struct {
 	AuthBackoffSecs        int                               // Default: 60
 	MaxConcurrentUploads   int                               // Default: 2 (conservative for slow networks)
 	MaxConcurrentCaptures  int                               // Default: 1; global limit on simultaneous capture jobs
-	NoAttemptCheckInterval time.Duration                     // Period for the upload no-attempt silence check (0 = disabled)
-	NoAttemptThreshold     time.Duration                     // Default silence threshold when a camera sets none (0 = 15m)
 	OnError                func(fingerprint, message string) // Optional: forward upload failure fingerprints to the health reporter
+	OnAttempt              func(cameraID string)             // Optional: each upload attempt, for the bridge-lifetime silence monitor
 
 	// Resource management
 	ResourceLimiter *resource.Limiter // Optional: limits concurrent CPU-intensive work
@@ -194,6 +193,7 @@ func (o *Orchestrator) AddCamera(cam camera.Camera, config CameraConfig, interva
 	o.captureWorkers[cameraID] = worker
 
 	// Create upload worker if it doesn't exist yet
+	uploadWorkerStarted := false
 	if o.uploadWorker == nil {
 		maxConcurrent := 2 // Default
 		if o.config.MaxConcurrentUploads > 0 {
@@ -207,20 +207,27 @@ func (o *Orchestrator) AddCamera(cam camera.Camera, config CameraConfig, interva
 			MaxConcurrent:     maxConcurrent,
 			// Hourly SFTP probe per camera when that camera's queue is empty.
 			ConnectionProbeInterval: time.Hour,
-			NoAttemptCheckInterval:  o.config.NoAttemptCheckInterval,
-			NoAttemptThreshold:      o.config.NoAttemptThreshold,
 			NoteError:               o.config.OnError,
+			OnAttempt:               o.config.OnAttempt,
 			Logger:                  o.logger,
 		}
 		o.uploadWorker = NewUploadWorker(uploadConfig)
+		uploadWorkerStarted = true
 	}
 
 	// Add queue with camera-specific uploader
 	o.uploadWorker.AddQueue(cameraID, q, config, uploader)
 
-	// If orchestrator has already been started, start this worker immediately
+	// If orchestrator has already been started, start this worker immediately.
+	// A newly created upload worker needs Start() as well: the orchestrator
+	// level Start() already ran, so without this the camera's images would
+	// queue forever (bridge booted with zero cameras, camera added later).
 	if !o.startTime.IsZero() {
 		worker.Start()
+		if uploadWorkerStarted {
+			o.uploadWorker.Start()
+			o.logger.Info("Upload worker started (hot-reload)")
+		}
 		o.logger.Info("Capture worker started (hot-reload)", "camera", cameraID)
 	}
 

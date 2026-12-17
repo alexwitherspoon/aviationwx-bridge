@@ -8,25 +8,25 @@ import (
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/logger"
 )
 
-// The no-attempt detector's production enablement is this config: a zero
-// NoAttemptCheckInterval silently disables the detector, so the values
-// initOrchestrator passes are pinned here.
-func TestOrchConfigEnablesNoAttemptDetector(t *testing.T) {
-	cfg := orchConfig("/dev/shm/aviationwx", config.GlobalSettings{}, nil, nil, logger.Default())
-	if cfg.NoAttemptCheckInterval <= 0 {
-		t.Fatalf("NoAttemptCheckInterval = %v, want > 0 (0 silently disables the detector)", cfg.NoAttemptCheckInterval)
-	}
-	if cfg.NoAttemptThreshold != readyzMinStale() {
-		t.Fatalf("NoAttemptThreshold = %v, want readyzMinStale() = %v", cfg.NoAttemptThreshold, readyzMinStale())
+// The silence monitor's attempt feed is this wiring: if OnAttempt were
+// dropped, the monitor would never see an attempt and every enabled camera
+// would report no_attempts from first sight. Pin that initOrchestrator
+// passes the callback through.
+func TestOrchConfigWiresAttemptFeed(t *testing.T) {
+	attempt := func(cameraID string) {}
+	cfg := orchConfig("/dev/shm/aviationwx", config.GlobalSettings{}, nil, attempt, nil, logger.Default())
+	if cfg.OnAttempt == nil {
+		t.Fatal("OnAttempt not wired; the silence monitor would never see an attempt")
 	}
 }
 
-// The worker default floor and the readyz floor share one env knob.
-func TestOrchConfigThresholdFollowsEnv(t *testing.T) {
+// The silence floor and the readyz floor share one env knob, so the k8s
+// readiness tuning and the upload silence window move together.
+func TestSilenceThresholdFollowsEnv(t *testing.T) {
 	t.Setenv("AVIATIONWX_READYZ_STALE_SECONDS", "300")
-	cfg := orchConfig("/dev/shm/aviationwx", config.GlobalSettings{}, nil, nil, logger.Default())
-	if cfg.NoAttemptThreshold != 300*time.Second {
-		t.Fatalf("NoAttemptThreshold = %v, want 300s (AVIATIONWX_READYZ_STALE_SECONDS)", cfg.NoAttemptThreshold)
+	cam := config.Camera{CaptureIntervalSeconds: 60}
+	if got := cameraStaleThreshold(cameraCaptureInterval(cam)); got != 300*time.Second {
+		t.Fatalf("silence threshold = %v, want 300s (AVIATIONWX_READYZ_STALE_SECONDS)", got)
 	}
 }
 

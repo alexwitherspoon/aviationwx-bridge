@@ -43,7 +43,7 @@ curl -fsSL https://raw.githubusercontent.com/alexwitherspoon/aviationwx-bridge/m
 
 **After installation:**
 - Web console: `http://<your-device-ip>:1229`
-- Default password: `aviationwx` (change this immediately!)
+- Default username/password: `admin` / `aviationwx` (change this immediately!)
 - Updates are checked on boot and once per day (systemd timer)
 - New GitHub releases apply automatically when the supervisor finds a newer version (see [Updates](#updates))
 

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Web console**: The login is now a real username + password form (default `admin` / `aviationwx`) instead of a single password prompt, with a clear error on failed login and an explicit Sign out control. Console auth failures are logged, and `GET /api/config` no longer returns the stored console password.
+- **Security**: Escaped all operator-controlled values rendered in the console to close a stored-XSS path.
+
 ## [2.14.0] - 2026-12-10
 
 Security update, cut ahead of the station weather adapters: the Go toolchain moves to 1.27.5, a security release, and x/crypto to 0.61.0. The upload path (sftp over SSH) and the camera and HTTP paths (x/net) run on exactly that code.

@@ -361,18 +361,42 @@ func (s *Service) SSHKnownHostsPath() string {
 	return filepath.Join(s.baseDir, "ssh_known_hosts")
 }
 
+// webConsoleUsername returns the web console username with the default fallback.
+func webConsoleUsername(wc *WebConsole) string {
+	if wc == nil || wc.Username == "" {
+		return "admin"
+	}
+	return wc.Username
+}
+
+// webConsolePassword returns the web console password with the default fallback.
+func webConsolePassword(wc *WebConsole) string {
+	if wc == nil || wc.Password == "" {
+		return "aviationwx"
+	}
+	return wc.Password
+}
+
+// GetWebUsername returns the web console username
+func (s *Service) GetWebUsername() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return webConsoleUsername(s.global.WebConsole)
+}
+
 // GetWebPassword returns the web console password
 func (s *Service) GetWebPassword() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return webConsolePassword(s.global.WebConsole)
+}
 
-	if s.global.WebConsole == nil {
-		return "aviationwx"
-	}
-	if s.global.WebConsole.Password != "" {
-		return s.global.WebConsole.Password
-	}
-	return "aviationwx"
+// GetWebCredentials returns the web console username and password from one
+// snapshot, so an auth check can never combine values from different revisions.
+func (s *Service) GetWebCredentials() (string, string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return webConsoleUsername(s.global.WebConsole), webConsolePassword(s.global.WebConsole)
 }
 
 // GetWebPort returns the web console port

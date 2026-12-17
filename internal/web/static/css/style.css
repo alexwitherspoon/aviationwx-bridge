@@ -1327,3 +1327,36 @@ select.form-control {
     color: var(--color-text-muted);
 }
 
+
+/* Login screen (shown until the operator authenticates) */
+#loginScreen {
+    position: fixed;
+    inset: 0;
+    z-index: 1000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 1rem;
+    background: var(--color-bg);
+}
+.login-card {
+    width: 100%;
+    max-width: 360px;
+    padding: 2rem;
+    border: 1px solid var(--color-border);
+    border-radius: 8px;
+    background: var(--color-surface);
+}
+.login-title { margin: 0 0 0.25rem; font-size: 1.25rem; }
+.login-subtitle { margin: 0 0 1.5rem; color: var(--color-text-muted); }
+.login-card label { display: block; margin: 0.75rem 0 0.25rem; font-weight: 500; }
+.login-card .form-control { width: 100%; }
+.login-error { color: var(--color-error, #ef4444); margin: 0.75rem 0; }
+.login-card .btn-block { width: 100%; margin-top: 1rem; }
+
+.nav-signout {
+    margin-left: 1rem;
+    color: var(--color-text-muted);
+    text-decoration: none;
+}
+.nav-signout:hover { color: var(--color-text); }

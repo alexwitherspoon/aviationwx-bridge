@@ -144,6 +144,151 @@ func TestConfigPutRejectsOversizedBody(t *testing.T) {
 	}
 }
 
+func TestAuthRequiresConsoleUsername(t *testing.T) {
+	server := testServerWithAuth(t, ServerConfig{})
+	pass := server.configService.GetWebPassword()
+	user := server.configService.GetWebUsername()
+
+	t.Run("wrong username rejected", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+		req.SetBasicAuth("root", pass)
+		w := httptest.NewRecorder()
+		server.GetMux().ServeHTTP(w, req)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", w.Code)
+		}
+	})
+
+	t.Run("correct username and password accepted", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+		req.SetBasicAuth(user, pass)
+		w := httptest.NewRecorder()
+		server.GetMux().ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d body=%s, want 200", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("wrong password rejected", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+		req.SetBasicAuth(user, "wrong")
+		w := httptest.NewRecorder()
+		server.GetMux().ServeHTTP(w, req)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", w.Code)
+		}
+	})
+}
+
+func TestAuthUsesConfiguredUsername(t *testing.T) {
+	tmpDir := t.TempDir()
+	svc, err := config.NewService(tmpDir)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	if err := svc.UpdateGlobal(func(g *config.GlobalSettings) error {
+		g.WebConsole = &config.WebConsole{Enabled: true, Username: "operator", Password: "test"}
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateGlobal: %v", err)
+	}
+	server := NewServer(ServerConfig{
+		ConfigService: svc,
+		GetStatus:     func() interface{} { return map[string]interface{}{"status": "ok"} },
+	})
+
+	t.Run("configured username accepted", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+		req.SetBasicAuth("operator", "test")
+		w := httptest.NewRecorder()
+		server.GetMux().ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d body=%s, want 200", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("default admin rejected when custom username set", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+		req.SetBasicAuth("admin", "test")
+		w := httptest.NewRecorder()
+		server.GetMux().ServeHTTP(w, req)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", w.Code)
+		}
+	})
+}
+
+func TestConfigGetRedactsWebConsolePassword(t *testing.T) {
+	server := testServerWithAuth(t, ServerConfig{})
+	pass := server.configService.GetWebPassword()
+	user := server.configService.GetWebUsername()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/config", nil)
+	req.SetBasicAuth(user, pass)
+	w := httptest.NewRecorder()
+	server.GetMux().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+	var body map[string]interface{}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	wc, _ := body["web_console"].(map[string]interface{})
+	if wc == nil {
+		t.Fatal("no web_console in response")
+	}
+	if _, exists := wc["password"]; exists {
+		t.Fatal("web_console.password must be redacted from GET /api/config")
+	}
+	if set, _ := wc["password_set"].(bool); !set {
+		t.Fatalf("web_console.password_set = %v, want true", wc["password_set"])
+	}
+}
+
+func TestConfigPutWebConsoleWithoutPasswordPreservesPassword(t *testing.T) {
+	server := testServerWithAuth(t, ServerConfig{})
+	user := server.configService.GetWebUsername()
+	pass := server.configService.GetWebPassword()
+
+	// PUT web_console without a password, as a round-trip of the redacted GET snapshot would.
+	body := `{"web_console":{"enabled":true}}`
+	req := httptest.NewRequest(http.MethodPut, "/api/config", bytes.NewBufferString(body))
+	req.SetBasicAuth(user, pass)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	server.GetMux().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT status = %d body=%s", w.Code, w.Body.String())
+	}
+
+	// The stored password must be unchanged, not reset to the default.
+	if got := server.configService.GetWebPassword(); got != pass {
+		t.Fatalf("password after passwordless PUT = %q, want %q (must not reset to default)", got, pass)
+	}
+	// The username must be unchanged too.
+	if got := server.configService.GetWebUsername(); got != user {
+		t.Fatalf("username after usernameless PUT = %q, want %q", got, user)
+	}
+}
+
+func TestConfigPutWebConsoleRejectsColonInUsername(t *testing.T) {
+	server := testServerWithAuth(t, ServerConfig{})
+	user := server.configService.GetWebUsername()
+	pass := server.configService.GetWebPassword()
+
+	// A colon in the username breaks Basic Auth, so it must be rejected on save.
+	body := `{"web_console":{"enabled":true,"username":"a:b"}}`
+	req := httptest.NewRequest(http.MethodPut, "/api/config", bytes.NewBufferString(body))
+	req.SetBasicAuth(user, pass)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	server.GetMux().ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("PUT status = %d body=%s, want 400", w.Code, w.Body.String())
+	}
+}
+
 // TestConfigPutPartialUploadSettingsPreservesTimezoneAndWebConsole verifies the settings UI pattern:
 // PUT only top-level upload/limit fields without resending nested objects or timezone.
 func TestConfigPutPartialUploadSettingsPreservesTimezoneAndWebConsole(t *testing.T) {

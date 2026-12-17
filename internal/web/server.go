@@ -89,6 +89,28 @@ func redactAPIKeyInConfigMap(out map[string]interface{}) {
 	out["api"] = api
 }
 
+// redactWebConsoleInConfigMap removes web_console.password from a GET /api/config map and
+// adds password_set, so the stored console password is not returned to the client.
+func redactWebConsoleInConfigMap(out map[string]interface{}) {
+	raw, ok := out["web_console"]
+	if !ok || raw == nil {
+		return
+	}
+	wc, ok := raw.(map[string]interface{})
+	if !ok {
+		return
+	}
+	pw, _ := wc["password"].(string)
+	delete(wc, "password")
+	wc["password_set"] = strings.TrimSpace(pw) != ""
+	// The deprecated basic_auth block also carries a password; redact it too.
+	if ba, ok := wc["basic_auth"].(map[string]interface{}); ok {
+		delete(ba, "password")
+		wc["basic_auth"] = ba
+	}
+	out["web_console"] = wc
+}
+
 // validateONVIFCameraForPost ensures ONVIF cameras have a usable endpoint and credentials after normalization.
 func validateONVIFCameraForPost(cam *config.Camera) error {
 	if cam.ONVIF == nil {
@@ -232,16 +254,37 @@ func (s *Server) GetMux() *http.ServeMux {
 	return s.mux
 }
 
-// Middleware
+// credentialsValid reports whether the request carries the console username and password.
+// Both expected values come from a single config snapshot so a check never combines a
+// username and password from different revisions.
+func (s *Server) credentialsValid(r *http.Request) bool {
+	username, password, ok := r.BasicAuth()
+	if !ok {
+		return false
+	}
+	expectedUsername, expectedPassword := s.configService.GetWebCredentials()
+	// Use constant-time comparison to prevent timing attacks on the password.
+	userOK := subtle.ConstantTimeCompare([]byte(username), []byte(expectedUsername)) == 1
+	passOK := subtle.ConstantTimeCompare([]byte(password), []byte(expectedPassword)) == 1
+	return userOK && passOK
+}
+
+// sanitizeLogValue removes control characters from a caller-supplied value so it
+// cannot inject fake records into the log stream.
+func sanitizeLogValue(v string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, v)
+}
 
 func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// Check for basic auth
-		_, password, ok := r.BasicAuth()
-		expectedPassword := s.configService.GetWebPassword()
-		// Use constant-time comparison to prevent timing attacks
-		passwordMatch := subtle.ConstantTimeCompare([]byte(password), []byte(expectedPassword)) == 1
-		if !ok || !passwordMatch {
+		if !s.credentialsValid(r) {
+			username, _, _ := r.BasicAuth()
+			s.log.Warn("web console auth failed", "username", sanitizeLogValue(username), "remote", r.RemoteAddr)
 			// Do not set WWW-Authenticate. The console SPA sends Authorization
 			// via fetch and prompts for the password in JS. A Basic challenge
 			// makes browsers show a second username/password dialog when
@@ -264,11 +307,7 @@ func (s *Server) staticMiddleware(fileServer http.Handler) http.HandlerFunc {
 		}
 
 		// All other static files require auth
-		_, password, ok := r.BasicAuth()
-		expectedPassword := s.configService.GetWebPassword()
-		// Use constant-time comparison to prevent timing attacks
-		passwordMatch := subtle.ConstantTimeCompare([]byte(password), []byte(expectedPassword)) == 1
-		if !ok || !passwordMatch {
+		if !s.credentialsValid(r) {
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
 		}
@@ -322,6 +361,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		out["max_concurrent_captures"] = effectiveMCC
 		out["max_concurrent_captures_auto"] = autoMCC
 		redactAPIKeyInConfigMap(out)
+		redactWebConsoleInConfigMap(out)
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(out)
 
@@ -361,12 +401,33 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		if updates.WebConsole != nil {
+			// Normalize and constrain the username: Basic Auth splits on the first
+			// colon, so a colon breaks login, and leading/trailing spaces would
+			// mismatch the login form's trim.
+			updates.WebConsole.Username = strings.TrimSpace(updates.WebConsole.Username)
+			if strings.Contains(updates.WebConsole.Username, ":") {
+				http.Error(w, "web_console.username cannot contain ':'", http.StatusBadRequest)
+				return
+			}
+		}
+
 		err = s.configService.UpdateGlobal(func(g *config.GlobalSettings) error {
 			// Nested sections first (full replacements from JSON)
 			if updates.Timezone != "" {
 				g.Timezone = updates.Timezone
 			}
 			if updates.WebConsole != nil {
+				// The GET snapshot redacts the password, so a PUT that omits it
+				// must keep the current value rather than reset to the default.
+				if g.WebConsole != nil {
+					if updates.WebConsole.Password == "" {
+						updates.WebConsole.Password = g.WebConsole.Password
+					}
+					if updates.WebConsole.Username == "" {
+						updates.WebConsole.Username = g.WebConsole.Username
+					}
+				}
 				g.WebConsole = updates.WebConsole
 			}
 			if updates.Global != nil {

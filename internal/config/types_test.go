@@ -78,6 +78,42 @@ func TestConfig_GetWebPassword(t *testing.T) {
 	}
 }
 
+func TestConfig_GetWebUsername(t *testing.T) {
+	tests := []struct {
+		name     string
+		config   Config
+		expected string
+	}{
+		{
+			name:     "nil web console returns admin",
+			config:   Config{},
+			expected: "admin",
+		},
+		{
+			name: "empty username returns admin",
+			config: Config{
+				WebConsole: &WebConsole{},
+			},
+			expected: "admin",
+		},
+		{
+			name: "custom username is returned",
+			config: Config{
+				WebConsole: &WebConsole{Username: "operator"},
+			},
+			expected: "operator",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.config.GetWebUsername(); got != tt.expected {
+				t.Errorf("GetWebUsername() = %v, want %v", got, tt.expected)
+			}
+		})
+	}
+}
+
 func TestConfig_GetWebPort(t *testing.T) {
 	tests := []struct {
 		name     string

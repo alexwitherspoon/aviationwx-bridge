@@ -142,6 +142,11 @@ type RTSP struct {
 	Username  string `json:"username,omitempty"`
 	Password  string `json:"password,omitempty"`
 	Substream bool   `json:"substream,omitempty"`
+	// TLSVerify opts back into certificate verification for rtsps:// sources.
+	// Default is verify off, since LAN cameras commonly use self-signed certs.
+	TLSVerify bool `json:"tls_verify,omitempty"`
+	// CAFile, when TLSVerify is set, pins the source by trusting this CA bundle.
+	CAFile string `json:"ca_file,omitempty"`
 }
 
 // Global represents global settings

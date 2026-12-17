@@ -233,6 +233,8 @@ MQTT example:
 | `username` | string | No | - | RTSP username |
 | `password` | string | No | - | RTSP password |
 | `substream` | boolean | No | `false` | Use substream (lower bandwidth) |
+| `tls_verify` | boolean | No | `false` | For `rtsps://` URLs: verify the source certificate. Default is off, because LAN cameras commonly present self-signed certs and ffmpeg 9.x verifies TLS by default, which would reject them. |
+| `ca_file` | string | No | - | For `rtsps://` URLs when `tls_verify` is true: path to a CA bundle to trust, to pin the source's certificate. |
 
 ### Camera ONVIF Object
 

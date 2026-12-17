@@ -369,7 +369,8 @@ Each camera has its own upload credentials. SFTP only (protocol "ftps"/"ftp" in 
 | `enabled` | boolean | `true` | Enable web console |
 | `port` | integer | `1229` | Web console port |
 | `username` | string | `"admin"` | Login username (must not contain `:`) |
-| `password` | string | `"aviationwx"` | Login password |
+| `password` | string | `"aviationwx"` | Legacy login password (plaintext), kept for migration only |
+| `password_hash` | string | (hashed) | bcrypt hash of the login password, preferred over `password`; write-only and never returned by the API |
 
 ### Upload SSH host key files (not in JSON)
 

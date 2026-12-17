@@ -132,8 +132,10 @@ const cameraRetryInterval = 15 * time.Minute
 // runSetWebPassword implements the set-web-password CLI subcommand: it writes a bcrypt
 // hash of the new console password into global.json and exits. It reads and writes
 // global.json directly so a corrupt or unreadable config is never replaced by defaults:
-// a recovery tool must not wipe the rest of the configuration. The host aviationwx CLI
-// runs it inside the container (docker exec), then restarts the container.
+// a recovery tool must not wipe the rest of the configuration. This matches the config
+// service's own update path, which also models only the fields the binary knows, so the
+// reset should run against an image at least as new as the config's writer. The host
+// aviationwx CLI runs it inside the container (docker exec), then restarts the container.
 func runSetWebPassword(args []string) int {
 	if len(args) != 1 || args[0] == "" {
 		fmt.Fprintln(os.Stderr, "usage: bridge set-web-password NEW_PASSWORD")
@@ -155,6 +157,8 @@ func runSetWebPassword(args []string) int {
 	} else if !os.IsNotExist(readErr) {
 		fmt.Fprintf(os.Stderr, "set-web-password: %v\n", readErr)
 		return 1
+	} else {
+		gs.Version = 2 // a missing file is a fresh install; write the current schema version
 	}
 
 	if gs.WebConsole == nil {

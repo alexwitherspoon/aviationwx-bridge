@@ -176,10 +176,11 @@ async function handleLoginSubmit(event) {
     hideLoginError();
     const status = await probeAuthWith(username, password);
     loginInFlight = false;
-    if (status !== 401 && status > 0) {
-        // Any response other than 401 means the server accepted the credentials;
-        // a degraded status (e.g. 503) must not block console access. Persist
-        // only after the probe so a failed attempt leaves nothing behind.
+    if (status !== 401 && status !== 429 && status > 0) {
+        // Any response other than 401 (or the auth throttle's 429) means the server
+        // accepted the credentials; a degraded status (e.g. 503) must not block
+        // console access. Persist only after the probe so a failed attempt leaves
+        // nothing behind.
         setWebUsername(username);
         setWebPassword(password);
         hideLoginScreen();
@@ -195,6 +196,9 @@ async function handleLoginSubmit(event) {
     } else if (status === 401) {
         clearWebAuth();
         showLoginError('Invalid username or password');
+    } else if (status === 429) {
+        clearWebAuth();
+        showLoginError('Too many failed login attempts. Wait a minute and try again.');
     } else {
         clearWebAuth();
         showLoginError('Could not reach the console. Check the connection.');

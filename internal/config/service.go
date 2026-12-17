@@ -371,7 +371,9 @@ func webConsoleUsername(wc *WebConsole) string {
 	return wc.Username
 }
 
-// webConsolePassword returns the web console password with the default fallback.
+// webConsolePassword returns the web console password with the default fallback (used by
+// the legacy plaintext verification path and GetWebPassword; a hashed password is
+// verified via webPasswordMatches, not here).
 func webConsolePassword(wc *WebConsole) string {
 	if wc == nil || wc.Password == "" {
 		return "aviationwx"

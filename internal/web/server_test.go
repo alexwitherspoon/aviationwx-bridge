@@ -256,6 +256,58 @@ func TestAuthFailureThrottle(t *testing.T) {
 	}
 }
 
+func TestAuthFailureThrottleStaticPath(t *testing.T) {
+	server := testServerWithAuth(t, ServerConfig{})
+	user := server.configService.GetWebUsername()
+
+	// Wrong-password requests to a non-exempt static path consume the same budget.
+	for i := 0; i < authMaxFailures; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/logo.png", nil)
+		req.RemoteAddr = "192.0.2.30:1234"
+		req.SetBasicAuth(user, "wrong")
+		w := httptest.NewRecorder()
+		server.GetMux().ServeHTTP(w, req)
+		if w.Code != http.StatusSeeOther {
+			t.Fatalf("attempt %d: status = %d, want 303", i+1, w.Code)
+		}
+	}
+	// The next request from that IP is throttled, even with correct credentials.
+	req := httptest.NewRequest(http.MethodGet, "/logo.png", nil)
+	req.RemoteAddr = "192.0.2.30:1234"
+	req.SetBasicAuth(user, "test")
+	w := httptest.NewRecorder()
+	server.GetMux().ServeHTTP(w, req)
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("throttled static status = %d, want 429", w.Code)
+	}
+}
+
+func TestAuthNoHeaderDoesNotConsumeBudget(t *testing.T) {
+	server := testServerWithAuth(t, ServerConfig{})
+	user := server.configService.GetWebUsername()
+
+	// A browser loading the login page sends no Authorization header; that must not
+	// count against the failed-login budget.
+	for i := 0; i < authMaxFailures+4; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/logo.png", nil)
+		req.RemoteAddr = "192.0.2.40:1234"
+		w := httptest.NewRecorder()
+		server.GetMux().ServeHTTP(w, req)
+		if w.Code != http.StatusSeeOther {
+			t.Fatalf("no-auth request %d: status = %d, want 303", i+1, w.Code)
+		}
+	}
+	// The same IP can still authenticate.
+	req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	req.RemoteAddr = "192.0.2.40:1234"
+	req.SetBasicAuth(user, "test")
+	w := httptest.NewRecorder()
+	server.GetMux().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+}
+
 func TestConfigGetRedactsWebConsolePassword(t *testing.T) {
 	server := testServerWithAuth(t, ServerConfig{})
 	pass := server.configService.GetWebPassword()

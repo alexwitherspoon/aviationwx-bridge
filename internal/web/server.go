@@ -320,7 +320,19 @@ func (s *Server) recordAuthFailure(ip string) {
 		f.count++
 		return
 	}
+	if len(s.authFailures) >= 1024 {
+		s.sweepAuthFailuresLocked()
+	}
 	s.authFailures[ip] = &authFailure{count: 1, windowStart: time.Now()}
+}
+
+// sweepAuthFailuresLocked removes expired throttle entries (caller holds authLock).
+func (s *Server) sweepAuthFailuresLocked() {
+	for k, f := range s.authFailures {
+		if time.Since(f.windowStart) > authWindow {
+			delete(s.authFailures, k)
+		}
+	}
 }
 
 func (s *Server) clearAuthFailures(ip string) {
@@ -337,17 +349,43 @@ func remoteIP(addr string) string {
 	return host
 }
 
+// checkAuth verifies the console auth for a request and enforces the failed-login
+// throttle. It returns authed (valid credentials) and throttled (the IP is locked
+// out). Only requests that sent an Authorization header count toward the budget, so
+// a browser loading the login page does not consume it.
+func (s *Server) checkAuth(r *http.Request) (authed, throttled bool) {
+	ip := remoteIP(r.RemoteAddr)
+	if s.authThrottled(ip) {
+		return false, true
+	}
+	if r.Header.Get("Authorization") == "" {
+		return false, false
+	}
+	if s.credentialsValid(r) {
+		s.clearAuthFailures(ip)
+		return true, false
+	}
+	username, _, _ := r.BasicAuth()
+	s.log.Warn("web console auth failed", "username", sanitizeLogValue(username), "remote", ip)
+	s.recordAuthFailure(ip)
+	return false, false
+}
+
+// writeAuthThrottled responds 429 with a Retry-After, so clients wait out the window
+// instead of looping.
+func writeAuthThrottled(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "60")
+	http.Error(w, "Too many failed login attempts", http.StatusTooManyRequests)
+}
+
 func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		ip := remoteIP(r.RemoteAddr)
-		if s.authThrottled(ip) {
-			http.Error(w, "Too many failed login attempts", http.StatusTooManyRequests)
+		authed, throttled := s.checkAuth(r)
+		if throttled {
+			writeAuthThrottled(w)
 			return
 		}
-		if !s.credentialsValid(r) {
-			username, _, _ := r.BasicAuth()
-			s.log.Warn("web console auth failed", "username", sanitizeLogValue(username), "remote", ip)
-			s.recordAuthFailure(ip)
+		if !authed {
 			// Do not set WWW-Authenticate. The console SPA sends Authorization
 			// via fetch and prompts for the password in JS. A Basic challenge
 			// makes browsers show a second username/password dialog when
@@ -356,7 +394,6 @@ func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
-		s.clearAuthFailures(ip)
 		next(w, r)
 	}
 }
@@ -370,8 +407,13 @@ func (s *Server) staticMiddleware(fileServer http.Handler) http.HandlerFunc {
 			return
 		}
 
-		// All other static files require auth
-		if !s.credentialsValid(r) {
+		// All other static files require auth, under the same throttle.
+		authed, throttled := s.checkAuth(r)
+		if throttled {
+			writeAuthThrottled(w)
+			return
+		}
+		if !authed {
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
 		}

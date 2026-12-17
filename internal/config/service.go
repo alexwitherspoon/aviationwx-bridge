@@ -510,6 +510,41 @@ func (s *Service) reload() error {
 	return nil
 }
 
+// WriteFileAtomic writes data to path atomically: it writes to a same-directory temp
+// file, syncs it, then renames over the destination, so a failed or partial write can
+// never leave a truncated file at path (see CODE_STYLE.md "Atomic writes").
+func WriteFileAtomic(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".config-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op once renamed
+	if err := tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	if dir, err := os.Open(filepath.Dir(path)); err == nil {
+		_ = dir.Sync()
+		_ = dir.Close()
+	}
+	return nil
+}
+
 // saveGlobal saves global config to disk (caller must hold lock)
 func (s *Service) saveGlobal() error {
 	path := filepath.Join(s.baseDir, "global.json")
@@ -529,7 +564,7 @@ func (s *Service) saveGlobal() error {
 	}
 
 	// Write with proper permissions (0600 = owner read/write; holds API key + console password)
-	if err := os.WriteFile(path, data, 0600); err != nil {
+	if err := WriteFileAtomic(path, data); err != nil {
 		return fmt.Errorf("write global config: %w", err)
 	}
 

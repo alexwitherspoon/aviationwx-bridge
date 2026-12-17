@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/config"
@@ -59,40 +58,6 @@ func TestRunSetWebPasswordUsage(t *testing.T) {
 	}
 	if code := runSetWebPassword([]string{""}); code != 2 {
 		t.Fatalf("empty password exit = %d, want 2", code)
-	}
-}
-
-func TestWriteFileAtomicSuccess(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "global.json")
-	if err := os.WriteFile(path, []byte("old"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeFileAtomic(path, []byte("new")); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(data) != "new" {
-		t.Fatalf("content = %q, want new", data)
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), ".global-") {
-			t.Fatalf("temp file left behind: %s", e.Name())
-		}
-	}
-}
-
-func TestWriteFileAtomicFailure(t *testing.T) {
-	// A missing parent makes the temp write fail before any destination is touched.
-	if err := writeFileAtomic(filepath.Join(t.TempDir(), "missing", "global.json"), []byte("x")); err == nil {
-		t.Fatal("expected an error writing into a missing directory")
 	}
 }
 

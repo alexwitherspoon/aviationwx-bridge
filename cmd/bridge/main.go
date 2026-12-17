@@ -172,7 +172,8 @@ func runSetWebPassword(args []string) int {
 	gs.WebConsole.PasswordHash = string(h)
 	gs.WebConsole.Password = ""
 
-	// Mirror saveGlobal: keep a backup, write owner-only.
+	// Keep a backup of the original, then write atomically so a failed or partial
+	// write never leaves the live config corrupt.
 	if readErr == nil {
 		if err := os.WriteFile(globalPath+".bak", original, 0600); err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: could not backup global config: %v\n", err)
@@ -183,13 +184,47 @@ func runSetWebPassword(args []string) int {
 		fmt.Fprintf(os.Stderr, "set-web-password: %v\n", err)
 		return 1
 	}
-	if err := os.WriteFile(globalPath, data, 0600); err != nil {
+	if err := writeFileAtomic(globalPath, data); err != nil {
 		fmt.Fprintf(os.Stderr, "set-web-password: %v\n", err)
 		return 1
 	}
 
 	fmt.Fprintln(os.Stdout, "Web console password updated.")
 	return 0
+}
+
+// writeFileAtomic writes data to path via a same-directory temp file and rename, so a
+// failure cannot leave a truncated file at the destination.
+func writeFileAtomic(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".global-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op once renamed
+	if err := tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	if dir, err := os.Open(filepath.Dir(path)); err == nil {
+		_ = dir.Sync()
+		_ = dir.Close()
+	}
+	return nil
 }
 
 func main() {

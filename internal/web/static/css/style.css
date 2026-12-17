@@ -1367,5 +1367,5 @@ select.form-control {
     color: var(--color-text-muted);
 }
 .login-forgot code {
-    white-space: nowrap;
+    overflow-wrap: anywhere;
 }

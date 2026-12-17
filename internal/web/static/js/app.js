@@ -1298,15 +1298,17 @@ function updateCameraOverview() {
     
     hydratePreviewImages();
     startSmoothImageRefresh();
-    initLastDisplayedCaptureTimes();
+    initLastDisplayedSuccessTimes();
 }
 
-function initLastDisplayedCaptureTimes() {
+function initLastDisplayedSuccessTimes() {
     if (!status?.orchestrator) return;
     status.orchestrator.camera_stats?.forEach((cs) => {
-        const t = cs.capture_stats?.last_capture_time;
-        if (t) {
-            lastDisplayedCaptureTime.set(cs.camera_id, new Date(t).getTime());
+        const t = new Date(cs.last_success).getTime();
+        // Skip a camera that never captured (Go zero time) instead of seeding
+        // the map with a meaningless negative success timestamp.
+        if (t > 0) {
+            lastDisplayedSuccessTime.set(cs.camera_id, t);
         }
     });
 }
@@ -3067,9 +3069,9 @@ setInterval(async () => {
     await refreshStatus();
 }, 30000);
 
-// Smooth image refresh: only when a new capture exists (last_capture_time changed)
+// Smooth image refresh: only when a new successful capture exists (last_success changed)
 let imageRefreshIntervals = new Map();
-let lastDisplayedCaptureTime = new Map();
+let lastDisplayedSuccessTime = new Map();
 
 function startSmoothImageRefresh() {
     imageRefreshIntervals.forEach((interval) => clearInterval(interval));
@@ -3090,16 +3092,16 @@ function startSmoothImageRefresh() {
 }
 
 function smoothRefreshImage(cameraId) {
-    if (!window.shouldRefreshPreview?.(cameraId, lastDisplayedCaptureTime, status)) {
+    if (!window.shouldRefreshPreview?.(cameraId, lastDisplayedSuccessTime, status)) {
         return;
     }
 
     const camStats = status?.orchestrator?.camera_stats?.find((cs) => cs.camera_id === cameraId);
-    const newCaptureTime = new Date(camStats.capture_stats.last_capture_time).getTime();
+    const newSuccessTime = new Date(camStats?.last_success).getTime();
 
     loadAuthenticatedPreview(cameraId).then(() => {
         if (previewBlobURLs.has(cameraId)) {
-            lastDisplayedCaptureTime.set(cameraId, newCaptureTime);
+            lastDisplayedSuccessTime.set(cameraId, newSuccessTime);
         }
     });
 }

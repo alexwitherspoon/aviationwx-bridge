@@ -1622,11 +1622,11 @@ function buildCameraCardDetails(cam) {
         </div>
         <div class="detail-row">
             <span class="label">Upload User</span>
-            <span class="value">${cam.upload?.username || 'Not configured'}</span>
+            <span class="value">${escapeHtml(cam.upload?.username || 'Not configured')}</span>
         </div>
         <div class="detail-row">
             <span class="label">Upload Host</span>
-            <span class="value">${cam.upload?.host || 'upload.aviationwx.org'}</span>
+            <span class="value">${escapeHtml(cam.upload?.host || 'upload.aviationwx.org')}</span>
         </div>
         ${captureErrorText}
         ${uploadFailureText}
@@ -1985,7 +1985,7 @@ function getCameraFormHtml(cam = null) {
                     <div class="form-group">
                         <label for="uploadUser">SFTP username (this camera)</label>
                         <input type="text" id="uploadUser" class="form-control" 
-                               value="${cam?.upload?.username || ''}"
+                               value="${escapeHtml(cam?.upload?.username || '')}"
                                required placeholder="e.g. account assigned to this camera">
                     </div>
                     <div class="form-group">
@@ -2002,7 +2002,7 @@ function getCameraFormHtml(cam = null) {
                 <div class="form-group">
                     <label for="uploadHost">Upload Server</label>
                     <input type="text" id="uploadHost" class="form-control" 
-                           value="${cam?.upload?.host || 'upload.aviationwx.org'}"
+                           value="${escapeHtml(cam?.upload?.host || 'upload.aviationwx.org')}"
                            readonly>
                     <p class="form-help">Default server for aviationwx.org</p>
                 </div>
@@ -2227,10 +2227,10 @@ async function testCamera() {
         } else {
             const errorText = await response.text();
             const msg = errorText.replace(/^Test failed: /, '').trim();
-            resultDiv.innerHTML = `<div class="test-result error">✗ ${msg || 'Snapshot failed'}</div>`;
+            resultDiv.innerHTML = `<div class="test-result error">✗ ${escapeHtml(msg || 'Snapshot failed')}</div>`;
         }
     } catch (err) {
-        resultDiv.innerHTML = `<div class="test-result error">✗ ${err.message}</div>`;
+        resultDiv.innerHTML = `<div class="test-result error">✗ ${escapeHtml(err.message)}</div>`;
     }
 }
 
@@ -2281,10 +2281,10 @@ async function testUpload() {
         if (result.status === 'ok') {
             resultDiv.innerHTML = '<div class="test-result success">✓ SFTP connection successful!</div>';
         } else {
-            resultDiv.innerHTML = `<div class="test-result error">✗ ${result.error || 'Connection failed'}</div>`;
+            resultDiv.innerHTML = `<div class="test-result error">✗ ${escapeHtml(result.error || 'Connection failed')}</div>`;
         }
     } catch (err) {
-        resultDiv.innerHTML = `<div class="test-result error">✗ ${err.message}</div>`;
+        resultDiv.innerHTML = `<div class="test-result error">✗ ${escapeHtml(err.message)}</div>`;
     }
 }
 

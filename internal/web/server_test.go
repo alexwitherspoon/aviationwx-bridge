@@ -218,6 +218,34 @@ func TestAuthUsesConfiguredUsername(t *testing.T) {
 	})
 }
 
+func TestConfigGetRedactsWebConsolePassword(t *testing.T) {
+	server := testServerWithAuth(t, ServerConfig{})
+	pass := server.configService.GetWebPassword()
+	user := server.configService.GetWebUsername()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/config", nil)
+	req.SetBasicAuth(user, pass)
+	w := httptest.NewRecorder()
+	server.GetMux().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+	var body map[string]interface{}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	wc, _ := body["web_console"].(map[string]interface{})
+	if wc == nil {
+		t.Fatal("no web_console in response")
+	}
+	if _, exists := wc["password"]; exists {
+		t.Fatal("web_console.password must be redacted from GET /api/config")
+	}
+	if set, _ := wc["password_set"].(bool); !set {
+		t.Fatalf("web_console.password_set = %v, want true", wc["password_set"])
+	}
+}
+
 // TestConfigPutPartialUploadSettingsPreservesTimezoneAndWebConsole verifies the settings UI pattern:
 // PUT only top-level upload/limit fields without resending nested objects or timezone.
 func TestConfigPutPartialUploadSettingsPreservesTimezoneAndWebConsole(t *testing.T) {

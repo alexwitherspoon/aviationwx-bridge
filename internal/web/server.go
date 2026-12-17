@@ -89,6 +89,23 @@ func redactAPIKeyInConfigMap(out map[string]interface{}) {
 	out["api"] = api
 }
 
+// redactWebConsoleInConfigMap removes web_console.password from a GET /api/config map and
+// adds password_set, so the stored console password is not returned to the client.
+func redactWebConsoleInConfigMap(out map[string]interface{}) {
+	raw, ok := out["web_console"]
+	if !ok || raw == nil {
+		return
+	}
+	wc, ok := raw.(map[string]interface{})
+	if !ok {
+		return
+	}
+	pw, _ := wc["password"].(string)
+	delete(wc, "password")
+	wc["password_set"] = strings.TrimSpace(pw) != ""
+	out["web_console"] = wc
+}
+
 // validateONVIFCameraForPost ensures ONVIF cameras have a usable endpoint and credentials after normalization.
 func validateONVIFCameraForPost(cam *config.Camera) error {
 	if cam.ONVIF == nil {
@@ -249,6 +266,8 @@ func (s *Server) credentialsValid(r *http.Request) bool {
 func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !s.credentialsValid(r) {
+			username, _, _ := r.BasicAuth()
+			s.log.Warn("web console auth failed", "username", username, "remote", r.RemoteAddr)
 			// Do not set WWW-Authenticate. The console SPA sends Authorization
 			// via fetch and prompts for the password in JS. A Basic challenge
 			// makes browsers show a second username/password dialog when
@@ -325,6 +344,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		out["max_concurrent_captures"] = effectiveMCC
 		out["max_concurrent_captures_auto"] = autoMCC
 		redactAPIKeyInConfigMap(out)
+		redactWebConsoleInConfigMap(out)
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(out)
 

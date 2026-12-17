@@ -13,7 +13,9 @@ readonly DATA_DIR="/data/aviationwx"
 # ============================================================================
 
 check_root() {
-    if [ "$EUID" -ne 0 ]; then
+    # AVIATIONWX_ALLOW_NON_ROOT lets the bats tests exercise the commands with a
+    # stubbed docker and without sudo; production use always runs as root.
+    if [ "$EUID" -ne 0 ] && [ "${AVIATIONWX_ALLOW_NON_ROOT:-0}" != "1" ]; then
         echo "Error: This command requires root privileges"
         echo "Try: sudo aviationwx $*"
         exit 1
@@ -137,6 +139,25 @@ cmd_recovery() {
     exec /usr/local/bin/aviationwx-recovery.sh
 }
 
+cmd_set_web_password() {
+    check_root
+    local newpass="${1:-}"
+    if [ -z "$newpass" ]; then
+        echo "Usage: sudo aviationwx set-web-password NEW_PASSWORD" >&2
+        exit 2
+    fi
+    # The console password lives in the container's config volume. Run the reset from the
+    # running bridge image so the bcrypt hash is written by the bridge itself.
+    if ! docker ps --filter "name=$CONTAINER_NAME" --format '{{.Names}}' | grep -q "$CONTAINER_NAME"; then
+        echo "Error: bridge container is not running" >&2
+        exit 1
+    fi
+    docker exec "$CONTAINER_NAME" /usr/local/bin/bridge set-web-password "$newpass"
+    echo "Restarting the bridge to apply the new password..."
+    docker restart "$CONTAINER_NAME" >/dev/null
+    echo "Web console password updated."
+}
+
 # ============================================================================
 # HELP
 # ============================================================================
@@ -154,6 +175,7 @@ Commands:
   restart               Restart bridge container (requires root)
   update                Force update check (requires root)
   recovery              Emergency recovery tool (requires root)
+  set-web-password PASSWORD  Set the web console password (requires root)
 
 Examples:
   aviationwx status
@@ -161,6 +183,7 @@ Examples:
   sudo aviationwx restart
   sudo aviationwx update
   sudo aviationwx recovery
+  sudo aviationwx set-web-password 'a new password'
 
 EOF
 }
@@ -185,6 +208,9 @@ main() {
             ;;
         recovery)
             cmd_recovery
+            ;;
+        set-web-password)
+            cmd_set_web_password "${2:-}"
             ;;
         -h|--help|help)
             usage

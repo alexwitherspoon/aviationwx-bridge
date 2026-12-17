@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/signal"
@@ -28,6 +29,7 @@ import (
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/upload"
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/web"
 	"github.com/alexwitherspoon/aviationwx-bridge/pkg/health"
+	"golang.org/x/crypto/bcrypt"
 )
 
 func init() {
@@ -127,6 +129,65 @@ type CachedImage struct {
 // cameraRetryInterval is how often enabled cameras that failed to start at boot are retried.
 const cameraRetryInterval = 15 * time.Minute
 
+// runSetWebPassword implements the set-web-password CLI subcommand: it writes a bcrypt
+// hash of the new console password into global.json and exits. It reads and writes
+// global.json directly so a corrupt or unreadable config is never replaced by defaults:
+// a recovery tool must not wipe the rest of the configuration. The host aviationwx CLI
+// runs it inside the container (docker exec), then restarts the container.
+func runSetWebPassword(args []string) int {
+	if len(args) != 1 || args[0] == "" {
+		fmt.Fprintln(os.Stderr, "usage: bridge set-web-password NEW_PASSWORD")
+		return 2
+	}
+	configDir := os.Getenv("AVIATIONWX_CONFIG_DIR")
+	if configDir == "" {
+		configDir = "/data"
+	}
+	globalPath := filepath.Join(configDir, "global.json")
+
+	var gs config.GlobalSettings
+	original, readErr := os.ReadFile(globalPath)
+	if readErr == nil {
+		if err := json.Unmarshal(original, &gs); err != nil {
+			fmt.Fprintf(os.Stderr, "set-web-password: %s is corrupt (%v); refusing to overwrite it\n", globalPath, err)
+			return 1
+		}
+	} else if !os.IsNotExist(readErr) {
+		fmt.Fprintf(os.Stderr, "set-web-password: %v\n", readErr)
+		return 1
+	}
+
+	if gs.WebConsole == nil {
+		gs.WebConsole = &config.WebConsole{}
+	}
+	h, err := bcrypt.GenerateFromPassword([]byte(args[0]), bcrypt.DefaultCost)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "set-web-password: %v\n", err)
+		return 1
+	}
+	gs.WebConsole.PasswordHash = string(h)
+	gs.WebConsole.Password = ""
+
+	// Mirror saveGlobal: keep a backup, write owner-only.
+	if readErr == nil {
+		if err := os.WriteFile(globalPath+".bak", original, 0600); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not backup global config: %v\n", err)
+		}
+	}
+	data, err := json.MarshalIndent(&gs, "", "  ")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "set-web-password: %v\n", err)
+		return 1
+	}
+	if err := os.WriteFile(globalPath, data, 0600); err != nil {
+		fmt.Fprintf(os.Stderr, "set-web-password: %v\n", err)
+		return 1
+	}
+
+	fmt.Fprintln(os.Stdout, "Web console password updated.")
+	return 0
+}
+
 func main() {
 	// Panic recovery - log crashes and exit gracefully
 	defer func() {
@@ -136,6 +197,14 @@ func main() {
 			os.Exit(2)
 		}
 	}()
+
+	// CLI subcommands run and exit; no args starts the server.
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "set-web-password":
+			os.Exit(runSetWebPassword(os.Args[2:]))
+		}
+	}
 
 	// Initialize logger
 	logger.Init()

@@ -2,7 +2,6 @@ package web
 
 import (
 	"context"
-	"crypto/subtle"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -22,6 +21,7 @@ import (
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/paths"
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/station"
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/upload"
+	"golang.org/x/crypto/bcrypt"
 )
 
 //go:embed static/*
@@ -89,8 +89,9 @@ func redactAPIKeyInConfigMap(out map[string]interface{}) {
 	out["api"] = api
 }
 
-// redactWebConsoleInConfigMap removes web_console.password from a GET /api/config map and
-// adds password_set, so the stored console password is not returned to the client.
+// redactWebConsoleInConfigMap removes the web_console password fields (password and
+// password_hash) from a GET /api/config map and adds password_set, so the stored console
+// password is not returned to the client.
 func redactWebConsoleInConfigMap(out map[string]interface{}) {
 	raw, ok := out["web_console"]
 	if !ok || raw == nil {
@@ -101,8 +102,10 @@ func redactWebConsoleInConfigMap(out map[string]interface{}) {
 		return
 	}
 	pw, _ := wc["password"].(string)
+	hash, _ := wc["password_hash"].(string)
 	delete(wc, "password")
-	wc["password_set"] = strings.TrimSpace(pw) != ""
+	delete(wc, "password_hash")
+	wc["password_set"] = strings.TrimSpace(hash) != "" || strings.TrimSpace(pw) != ""
 	// The deprecated basic_auth block also carries a password; redact it too.
 	if ba, ok := wc["basic_auth"].(map[string]interface{}); ok {
 		delete(ba, "password")
@@ -255,18 +258,14 @@ func (s *Server) GetMux() *http.ServeMux {
 }
 
 // credentialsValid reports whether the request carries the console username and password.
-// Both expected values come from a single config snapshot so a check never combines a
-// username and password from different revisions.
+// The Service verifies the username and password from one config snapshot, checking the
+// password against its stored hash.
 func (s *Server) credentialsValid(r *http.Request) bool {
 	username, password, ok := r.BasicAuth()
 	if !ok {
 		return false
 	}
-	expectedUsername, expectedPassword := s.configService.GetWebCredentials()
-	// Use constant-time comparison to prevent timing attacks on the password.
-	userOK := subtle.ConstantTimeCompare([]byte(username), []byte(expectedUsername)) == 1
-	passOK := subtle.ConstantTimeCompare([]byte(password), []byte(expectedPassword)) == 1
-	return userOK && passOK
+	return s.configService.VerifyWebCredentials(username, password)
 }
 
 // sanitizeLogValue removes control characters from a caller-supplied value so it
@@ -418,15 +417,29 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 				g.Timezone = updates.Timezone
 			}
 			if updates.WebConsole != nil {
+				newPassword := updates.WebConsole.Password
+				// The server owns password_hash; ignore anything the client sends and
+				// only preserve the current hash or hash a genuinely new password below.
+				updates.WebConsole.PasswordHash = ""
 				// The GET snapshot redacts the password, so a PUT that omits it
 				// must keep the current value rather than reset to the default.
 				if g.WebConsole != nil {
-					if updates.WebConsole.Password == "" {
+					if newPassword == "" {
+						updates.WebConsole.PasswordHash = g.WebConsole.PasswordHash
 						updates.WebConsole.Password = g.WebConsole.Password
 					}
 					if updates.WebConsole.Username == "" {
 						updates.WebConsole.Username = g.WebConsole.Username
 					}
+				}
+				if newPassword != "" {
+					// A genuinely new plaintext password: hash it and drop the legacy value.
+					h, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
+					if err != nil {
+						return err
+					}
+					updates.WebConsole.PasswordHash = string(h)
+					updates.WebConsole.Password = ""
 				}
 				g.WebConsole = updates.WebConsole
 			}

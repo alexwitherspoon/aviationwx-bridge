@@ -18,6 +18,7 @@ import (
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/station"
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/update"
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/upload"
+	"golang.org/x/crypto/bcrypt"
 )
 
 // TestTimezoneUpdate tests the PUT /api/time endpoint
@@ -289,6 +290,70 @@ func TestConfigPutWebConsoleRejectsColonInUsername(t *testing.T) {
 	}
 }
 
+func TestConfigGetRedactsWebConsolePasswordHash(t *testing.T) {
+	server := testServerWithAuth(t, ServerConfig{})
+	user := server.configService.GetWebUsername()
+
+	hash, err := bcrypt.GenerateFromPassword([]byte("newsecret"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.configService.UpdateGlobal(func(g *config.GlobalSettings) error {
+		g.WebConsole.PasswordHash = string(hash)
+		g.WebConsole.Password = ""
+		return nil
+	})
+
+	// Authenticate with the hashed password.
+	req := httptest.NewRequest(http.MethodGet, "/api/config", nil)
+	req.SetBasicAuth(user, "newsecret")
+	w := httptest.NewRecorder()
+	server.GetMux().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+	var body map[string]interface{}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	wc, _ := body["web_console"].(map[string]interface{})
+	if wc == nil {
+		t.Fatal("no web_console in response")
+	}
+	if _, exists := wc["password_hash"]; exists {
+		t.Fatal("web_console.password_hash must be redacted from GET /api/config")
+	}
+	if set, _ := wc["password_set"].(bool); !set {
+		t.Fatal("web_console.password_set should be true when a hash is set")
+	}
+}
+
+func TestConfigPutWebConsoleIgnoresClientHash(t *testing.T) {
+	server := testServerWithAuth(t, ServerConfig{})
+	user := server.configService.GetWebUsername()
+	pass := server.configService.GetWebPassword()
+
+	// A client-supplied hash must not be written verbatim; the server owns password_hash.
+	body := `{"web_console":{"enabled":true,"password_hash":"garbage"}}`
+	req := httptest.NewRequest(http.MethodPut, "/api/config", bytes.NewBufferString(body))
+	req.SetBasicAuth(user, pass)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	server.GetMux().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT status = %d body=%s", w.Code, w.Body.String())
+	}
+
+	g := server.configService.GetGlobal()
+	if g.WebConsole == nil || g.WebConsole.PasswordHash == "garbage" {
+		t.Fatalf("client-supplied password_hash must be ignored, got %+v", g.WebConsole)
+	}
+	// The existing password must keep verifying after the hash-only PUT.
+	if !server.configService.VerifyWebCredentials("admin", "test") {
+		t.Fatal("original password should still verify after a hash-only PUT")
+	}
+}
+
 // TestConfigPutPartialUploadSettingsPreservesTimezoneAndWebConsole verifies the settings UI pattern:
 // PUT only top-level upload/limit fields without resending nested objects or timezone.
 func TestConfigPutPartialUploadSettingsPreservesTimezoneAndWebConsole(t *testing.T) {
@@ -428,8 +493,14 @@ func TestConfigPutWebConsoleOnlyPreservesOtherFields(t *testing.T) {
 	if g.MaxConcurrentUploads != 2 {
 		t.Errorf("max_concurrent_uploads: want 2, got %d", g.MaxConcurrentUploads)
 	}
-	if g.WebConsole == nil || g.WebConsole.Password != "newsecret" || g.WebConsole.Port != 3333 {
-		t.Errorf("web_console: want port 3333 password newsecret, got %+v", g.WebConsole)
+	if g.WebConsole == nil || g.WebConsole.Port != 3333 {
+		t.Errorf("web_console: want port 3333, got %+v", g.WebConsole)
+	}
+	if g.WebConsole.PasswordHash == "" {
+		t.Errorf("web_console: want a stored password hash, got %+v", g.WebConsole)
+	}
+	if !svc.VerifyWebCredentials("admin", "newsecret") {
+		t.Errorf("web_console: new password should verify, got %+v", g.WebConsole)
 	}
 }
 

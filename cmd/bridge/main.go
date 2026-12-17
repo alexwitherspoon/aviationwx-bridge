@@ -293,7 +293,7 @@ func main() {
 		log.Info("Web console available",
 			"url", fmt.Sprintf("http://localhost:%d", port),
 			"username", configService.GetWebUsername(),
-			"password_set", configService.GetWebPassword() != "")
+			"password_set", configService.WebPasswordSet())
 		if err := bridge.webServer.Start(); err != nil {
 			log.Error("Web server error", "error", err)
 			webErrChan <- err

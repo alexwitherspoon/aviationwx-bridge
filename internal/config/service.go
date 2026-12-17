@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/hardware"
+	"golang.org/x/crypto/bcrypt"
 )
 
 // Service provides centralized config management with file-per-camera storage
@@ -97,9 +99,9 @@ func NewService(baseDir string) (*Service, error) {
 			TimeoutUploadSeconds:  300,
 			SNTP:                  &defaultSNTP,
 			WebConsole: &WebConsole{
-				Enabled:  true,
-				Port:     1229,
-				Password: "aviationwx",
+				Enabled:      true,
+				Port:         1229,
+				PasswordHash: defaultWebPasswordHash,
 			},
 		}
 		// Save defaults
@@ -391,12 +393,47 @@ func (s *Service) GetWebPassword() string {
 	return webConsolePassword(s.global.WebConsole)
 }
 
-// GetWebCredentials returns the web console username and password from one
-// snapshot, so an auth check can never combine values from different revisions.
-func (s *Service) GetWebCredentials() (string, string) {
+// defaultWebPasswordHash is the bcrypt hash of the default console password, computed once
+// so a fresh install never stores the plaintext default on disk.
+var defaultWebPasswordHash = func() string {
+	h, err := bcrypt.GenerateFromPassword([]byte("aviationwx"), bcrypt.DefaultCost)
+	if err != nil {
+		return "" // auth falls back to the default value
+	}
+	return string(h)
+}()
+
+// webPasswordSet reports whether a web console password is configured (hashed or legacy).
+func webPasswordSet(wc *WebConsole) bool {
+	return wc != nil && (wc.PasswordHash != "" || wc.Password != "")
+}
+
+// webPasswordMatches verifies a submitted password against the stored hash, falling
+// back to the legacy plaintext value so existing configs keep working during migration.
+func webPasswordMatches(wc *WebConsole, password string) bool {
+	if wc != nil && wc.PasswordHash != "" {
+		return bcrypt.CompareHashAndPassword([]byte(wc.PasswordHash), []byte(password)) == nil
+	}
+	return subtle.ConstantTimeCompare([]byte(password), []byte(webConsolePassword(wc))) == 1
+}
+
+// WebPasswordSet reports whether a web console password is configured.
+func (s *Service) WebPasswordSet() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return webConsoleUsername(s.global.WebConsole), webConsolePassword(s.global.WebConsole)
+	return webPasswordSet(s.global.WebConsole)
+}
+
+// VerifyWebCredentials reports whether the submitted username and password match the
+// current web console credentials, from one snapshot and verifying the password
+// against its stored hash.
+func (s *Service) VerifyWebCredentials(username, password string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if subtle.ConstantTimeCompare([]byte(username), []byte(webConsoleUsername(s.global.WebConsole))) != 1 {
+		return false
+	}
+	return webPasswordMatches(s.global.WebConsole, password)
 }
 
 // GetWebPort returns the web console port

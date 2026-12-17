@@ -205,9 +205,12 @@ type WebConsole struct {
 	Enabled  bool   `json:"enabled,omitempty"`  // Default: true
 	Port     int    `json:"port,omitempty"`     // Default: 1229
 	Username string `json:"username,omitempty"` // Default: "admin"; must not contain ':' (Basic Auth splits there)
-	Password string `json:"password,omitempty"` // Default: "aviationwx"
+	// Password is the legacy plaintext console password, kept for migration only.
+	Password string `json:"password,omitempty"`
+	// PasswordHash is the bcrypt hash of the console password; preferred over Password.
+	PasswordHash string `json:"password_hash,omitempty"`
 
-	// Deprecated: use Password instead
+	// Deprecated: use PasswordHash instead
 	BasicAuth *BasicAuth `json:"basic_auth,omitempty"`
 }
 

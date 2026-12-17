@@ -7,9 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.14.1] - 2026-12-17
+
+### Fixed
+- **Capture**: `rtsps://` capture now tolerates self-signed camera certificate sources. LAN cameras commonly present a self-signed cert and ffmpeg 9.x verifies TLS by default, so a base-image ffmpeg bump silently broke every such capture; the fix passes `-tls_verify 0` for `rtsps://` by default, with `rtsp.tls_verify` and `rtsp.ca_file` to opt back into verification or pin a specific CA. (#210)
+- **Health**: `/readyz` is now process-level (ready when the scheduler is running), so a down camera or weather source no longer marks the bridge unhealthy or triggers a container restart. Camera and source health is reported per source in `/api/status` and the console. (#211)
+- **Web console**: The dashboard no longer renders blank when the config is not yet loaded. (#212)
+- **Web console**: Camera previews no longer reload on failed capture attempts (the preview refresh is now gated on a successful capture, not every attempt). (#216)
+
 ### Changed
-- **Web console**: The login is now a real username + password form (default `admin` / `aviationwx`) instead of a single password prompt, with a clear error on failed login and an explicit Sign out control. Console auth failures are logged, and `GET /api/config` no longer returns the stored console password.
-- **Security**: Escaped all operator-controlled values rendered in the console to close a stored-XSS path.
+- **Web console**: The login is now a real username + password form (default `admin` / `aviationwx`) instead of a single password prompt, with a clear error on failed login, username-aware auth, and an explicit Sign out control. Console auth failures are logged, and `GET /api/config` no longer returns the stored console password. (#213)
+
+### Security
+- Escaped all operator-controlled values rendered in the console to close a stored-XSS path that could have exposed the console credential. (#213)
 
 ## [2.14.0] - 2026-12-10
 

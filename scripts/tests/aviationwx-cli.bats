@@ -1,7 +1,7 @@
 #!/usr/bin/env bats
 
-# Tests for the aviationwx host CLI set-web-password command.
-# Runs as root (the bridge container owns Docker), with a stubbed docker binary.
+# Tests for the aviationwx host CLI set-web-password command, with a stubbed docker
+# binary and the root check overridden so they run in CI without sudo.
 
 setup() {
     # Override the root check so the tests run in CI without sudo, against a stubbed docker.

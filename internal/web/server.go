@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/camera"
@@ -146,6 +148,11 @@ type Server struct {
 	server        *http.Server
 	log           *logger.Logger
 
+	// Failed console auth attempts keyed by remote IP, to slow brute force that would
+	// otherwise spend a bcrypt compare on every try.
+	authLock     sync.Mutex
+	authFailures map[string]*authFailure
+
 	// Callbacks to bridge services
 	getStatus                 func() interface{}
 	getReadiness              func() (ok bool, reason string)
@@ -186,6 +193,7 @@ func NewServer(cfg ServerConfig) *Server {
 		configService:             cfg.ConfigService,
 		mux:                       http.NewServeMux(),
 		log:                       logger.Default(),
+		authFailures:              make(map[string]*authFailure),
 		getStatus:                 cfg.GetStatus,
 		getReadiness:              cfg.GetReadiness,
 		testCamera:                cfg.TestCamera,
@@ -279,11 +287,67 @@ func sanitizeLogValue(v string) string {
 	}, v)
 }
 
+// authFailure tracks failed console logins for one remote IP inside a window.
+type authFailure struct {
+	count       int
+	windowStart time.Time
+}
+
+const (
+	authMaxFailures = 8
+	authWindow      = time.Minute
+)
+
+// authThrottled reports whether the remote IP has exhausted its failed-login budget.
+func (s *Server) authThrottled(ip string) bool {
+	s.authLock.Lock()
+	defer s.authLock.Unlock()
+	f, ok := s.authFailures[ip]
+	if !ok {
+		return false
+	}
+	if time.Since(f.windowStart) > authWindow {
+		delete(s.authFailures, ip)
+		return false
+	}
+	return f.count >= authMaxFailures
+}
+
+func (s *Server) recordAuthFailure(ip string) {
+	s.authLock.Lock()
+	defer s.authLock.Unlock()
+	if f, ok := s.authFailures[ip]; ok && time.Since(f.windowStart) <= authWindow {
+		f.count++
+		return
+	}
+	s.authFailures[ip] = &authFailure{count: 1, windowStart: time.Now()}
+}
+
+func (s *Server) clearAuthFailures(ip string) {
+	s.authLock.Lock()
+	defer s.authLock.Unlock()
+	delete(s.authFailures, ip)
+}
+
+func remoteIP(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	return host
+}
+
 func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		ip := remoteIP(r.RemoteAddr)
+		if s.authThrottled(ip) {
+			http.Error(w, "Too many failed login attempts", http.StatusTooManyRequests)
+			return
+		}
 		if !s.credentialsValid(r) {
 			username, _, _ := r.BasicAuth()
-			s.log.Warn("web console auth failed", "username", sanitizeLogValue(username), "remote", r.RemoteAddr)
+			s.log.Warn("web console auth failed", "username", sanitizeLogValue(username), "remote", ip)
+			s.recordAuthFailure(ip)
 			// Do not set WWW-Authenticate. The console SPA sends Authorization
 			// via fetch and prompts for the password in JS. A Basic challenge
 			// makes browsers show a second username/password dialog when
@@ -292,6 +356,7 @@ func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
+		s.clearAuthFailures(ip)
 		next(w, r)
 	}
 }

@@ -198,11 +198,15 @@ func main() {
 		}
 	}()
 
-	// CLI subcommands run and exit; no args starts the server.
+	// CLI subcommands run and exit; no args starts the server. An unknown first
+	// argument fails loudly rather than silently starting a second server.
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "set-web-password":
 			os.Exit(runSetWebPassword(os.Args[2:]))
+		default:
+			fmt.Fprintf(os.Stderr, "bridge: unknown command %q\n", os.Args[1])
+			os.Exit(2)
 		}
 	}
 

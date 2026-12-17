@@ -644,8 +644,8 @@ func TestWebPasswordSet(t *testing.T) {
 	tmpDir := t.TempDir()
 	svc, _ := NewService(tmpDir)
 
-	// The on-disk default seeds web_console.password = "aviationwx", so a fresh
-	// config reports a password set (the default is effective).
+	// The on-disk default seeds a hashed default password, so a fresh config
+	// reports a password set (the default is effective).
 	if !svc.WebPasswordSet() {
 		t.Error("default-seeded config should report a password set")
 	}

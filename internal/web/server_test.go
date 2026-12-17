@@ -219,6 +219,43 @@ func TestAuthUsesConfiguredUsername(t *testing.T) {
 	})
 }
 
+func TestAuthFailureThrottle(t *testing.T) {
+	server := testServerWithAuth(t, ServerConfig{}) // password "test"
+	user := server.configService.GetWebUsername()
+
+	// Repeated wrong passwords from one IP exhaust its budget.
+	for i := 0; i < authMaxFailures; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+		req.RemoteAddr = "192.0.2.10:1234"
+		req.SetBasicAuth(user, "wrong")
+		w := httptest.NewRecorder()
+		server.GetMux().ServeHTTP(w, req)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: status = %d, want 401", i+1, w.Code)
+		}
+	}
+
+	// The next request from that IP is throttled, even with a correct password.
+	req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	req.RemoteAddr = "192.0.2.10:1234"
+	req.SetBasicAuth(user, "test")
+	w := httptest.NewRecorder()
+	server.GetMux().ServeHTTP(w, req)
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("throttled status = %d, want 429", w.Code)
+	}
+
+	// A different IP is not throttled.
+	req2 := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	req2.RemoteAddr = "192.0.2.20:1234"
+	req2.SetBasicAuth(user, "test")
+	w2 := httptest.NewRecorder()
+	server.GetMux().ServeHTTP(w2, req2)
+	if w2.Code != http.StatusOK {
+		t.Fatalf("different ip status = %d, want 200", w2.Code)
+	}
+}
+
 func TestConfigGetRedactsWebConsolePassword(t *testing.T) {
 	server := testServerWithAuth(t, ServerConfig{})
 	pass := server.configService.GetWebPassword()

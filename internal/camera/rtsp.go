@@ -45,6 +45,7 @@ func (c *RTSPCamera) Capture(ctx context.Context) ([]byte, error) {
 
 	// Build final RTSP URL with all modifications
 	rtspURL := c.config.RTSP.URL
+	isTLS := isRTSPSURL(rtspURL)
 
 	// If substream is preferred and URL supports it, modify URL
 	// (This is camera-specific - some cameras have substream URLs)
@@ -55,31 +56,9 @@ func (c *RTSPCamera) Capture(ctx context.Context) ([]byte, error) {
 		rtspURL = c.modifyURLForSubstream(rtspURL)
 	}
 
-	// Add authentication if provided and not already in URL
-	if c.config.RTSP.Username != "" && c.config.RTSP.Password != "" {
-		if !containsCredentials(rtspURL) {
-			rtspURL = fmt.Sprintf("rtsp://%s:%s@%s",
-				c.config.RTSP.Username,
-				c.config.RTSP.Password,
-				extractHostPath(rtspURL))
-		}
-	}
+	rtspURL = applyCredentials(rtspURL, c.config.RTSP.Username, c.config.RTSP.Password, isTLS)
 
-	// Build ffmpeg command
-	// -rtsp_transport tcp: Use TCP for more reliable connection
-	// -i: Input RTSP URL
-	// -vframes 1: Capture only one frame
-	// -f image2: Output format as image
-	// -vcodec mjpeg: Use MJPEG codec for JPEG output
-	// -: Output to stdout
-	args := []string{
-		"-rtsp_transport", "tcp",
-		"-i", rtspURL,
-		"-vframes", "1",
-		"-f", "image2",
-		"-vcodec", "mjpeg",
-		"-",
-	}
+	args := buildRTSPFFmpegArgs(rtspURL, isTLS, c.config.RTSP)
 
 	// Create ffmpeg command
 	cmd := exec.CommandContext(captureCtx, "ffmpeg", args...)
@@ -143,6 +122,51 @@ func (c *RTSPCamera) Type() string {
 }
 
 // Helper functions
+
+// isRTSPSURL reports whether u is an rtsps:// source. Schemes are case-insensitive and a
+// camera URL may carry surrounding whitespace, so normalize before the prefix check.
+func isRTSPSURL(u string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(u)), "rtsps://")
+}
+
+// applyCredentials inserts username:password into the URL when they are not already present,
+// preserving the rtsps scheme so the TLS decision is not lost to the rewrite.
+func applyCredentials(rtspURL, username, password string, isTLS bool) string {
+	if username == "" || password == "" || containsCredentials(rtspURL) {
+		return rtspURL
+	}
+	scheme := "rtsp"
+	if isTLS {
+		scheme = "rtsps"
+	}
+	return fmt.Sprintf("%s://%s:%s@%s", scheme, username, password, extractHostPath(rtspURL))
+}
+
+// buildRTSPFFmpegArgs assembles the ffmpeg arguments for a single RTSP frame capture.
+// For rtsps:// sources the default is -tls_verify 0, because LAN cameras commonly present
+// a self-signed cert and ffmpeg 9.x verifies TLS by default. An explicit tls_verify opts
+// back into verification, and ca_file pins the source by trusting a specific CA bundle.
+func buildRTSPFFmpegArgs(rtspURL string, isTLS bool, rtsp *RTSPConfig) []string {
+	args := []string{"-rtsp_transport", "tcp"}
+	if isTLS {
+		if rtsp != nil && rtsp.TLSVerify {
+			args = append(args, "-tls_verify", "1")
+			if rtsp.CAFile != "" {
+				args = append(args, "-ca_file", rtsp.CAFile)
+			}
+		} else {
+			args = append(args, "-tls_verify", "0")
+		}
+	}
+	args = append(args,
+		"-i", rtspURL,
+		"-vframes", "1",
+		"-f", "image2",
+		"-vcodec", "mjpeg",
+		"-",
+	)
+	return args
+}
 
 // modifyURLForSubstream attempts to modify RTSP URL for substream
 // This is camera-specific and may need adjustment per camera model

@@ -700,6 +700,8 @@ func (b *Bridge) createCamera(camConfig config.Camera) (camera.Camera, error) {
 			Username:  camConfig.RTSP.Username,
 			Password:  camConfig.RTSP.Password,
 			Substream: camConfig.RTSP.Substream,
+			TLSVerify: camConfig.RTSP.TLSVerify,
+			CAFile:    camConfig.RTSP.CAFile,
 		}
 	}
 

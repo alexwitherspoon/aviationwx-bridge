@@ -616,7 +616,7 @@ func TestHealthz(t *testing.T) {
 					},
 				}
 			},
-			GetCaptureReadiness: func() (bool, string) {
+			GetReadiness: func() (bool, string) {
 				return true, ""
 			},
 		})
@@ -640,7 +640,7 @@ func TestHealthz(t *testing.T) {
 					},
 				}
 			},
-			GetCaptureReadiness: func() (bool, string) {
+			GetReadiness: func() (bool, string) {
 				return true, ""
 			},
 		})
@@ -668,7 +668,7 @@ func TestHealthz(t *testing.T) {
 			GetStatus: func() interface{} {
 				return nil
 			},
-			GetCaptureReadiness: func() (bool, string) {
+			GetReadiness: func() (bool, string) {
 				return true, ""
 			},
 		})
@@ -699,7 +699,7 @@ func TestHealthz(t *testing.T) {
 				time.Sleep(200 * time.Millisecond)
 				return map[string]interface{}{"status": "ok"}
 			},
-			GetCaptureReadiness: func() (bool, string) {
+			GetReadiness: func() (bool, string) {
 				return true, ""
 			},
 		})
@@ -721,14 +721,14 @@ func TestHealthz(t *testing.T) {
 		}
 	})
 
-	t.Run("captureNotReadyReturns503", func(t *testing.T) {
+	t.Run("notReadyReturns503", func(t *testing.T) {
 		s := NewServer(ServerConfig{
 			ConfigService: testServerConfigService(t),
 			GetStatus: func() interface{} {
 				return map[string]interface{}{"status": "ok"}
 			},
-			GetCaptureReadiness: func() (bool, string) {
-				return false, "camera cam1: last success 2h ago"
+			GetReadiness: func() (bool, string) {
+				return false, "orchestrator not running"
 			},
 		})
 		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
@@ -801,7 +801,7 @@ func TestReadyz(t *testing.T) {
 			GetStatus: func() interface{} {
 				return map[string]interface{}{"status": "ok"}
 			},
-			GetCaptureReadiness: func() (bool, string) {
+			GetReadiness: func() (bool, string) {
 				return false, "test reason"
 			},
 		})
@@ -819,7 +819,7 @@ func TestReadyz(t *testing.T) {
 			GetStatus: func() interface{} {
 				return map[string]interface{}{"status": "ok"}
 			},
-			GetCaptureReadiness: func() (bool, string) {
+			GetReadiness: func() (bool, string) {
 				return true, ""
 			},
 		})

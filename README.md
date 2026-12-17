@@ -87,7 +87,7 @@ services:
 
 **We provide:**
 - Semantic versioned Docker images (`:latest`, `:1.0.0`, `:1.0`)
-- Health: `/readyz` (capture readiness, used by Docker); `/healthz` (process status)
+- Health: `/readyz` (process readiness, used by Docker and the watchdog); `/healthz` (aggregated status)
 - Changelog with breaking changes clearly marked
 
 ---

@@ -123,7 +123,7 @@ type Server struct {
 
 	// Callbacks to bridge services
 	getStatus                 func() interface{}
-	getCaptureReadiness       func() (ok bool, reason string)
+	getReadiness              func() (ok bool, reason string)
 	testCamera                func(camConfig config.Camera) ([]byte, error)
 	testUpload                func(uploadConfig config.Upload) error
 	testAPIBootstrap          func(key, baseURL string) (map[string]interface{}, error)
@@ -138,10 +138,10 @@ type Server struct {
 type ServerConfig struct {
 	ConfigService *config.Service
 	GetStatus     func() interface{}
-	// GetCaptureReadiness, if non-nil, backs GET /readyz for host-side capture health checks (no auth).
-	GetCaptureReadiness func() (ok bool, reason string)
-	TestCamera          func(camConfig config.Camera) ([]byte, error)
-	TestUpload          func(uploadConfig config.Upload) error
+	// GetReadiness, if non-nil, backs GET /readyz and /healthz with process-level readiness (no auth).
+	GetReadiness func() (ok bool, reason string)
+	TestCamera   func(camConfig config.Camera) ([]byte, error)
+	TestUpload   func(uploadConfig config.Upload) error
 	// TestAPIBootstrap probes GET /v1/bridge/bootstrap with optional unsaved key/base_url.
 	TestAPIBootstrap func(key, baseURL string) (map[string]interface{}, error)
 	// TestAPIHealth posts one health heartbeat using the configured reporter.
@@ -162,7 +162,7 @@ func NewServer(cfg ServerConfig) *Server {
 		mux:                       http.NewServeMux(),
 		log:                       logger.Default(),
 		getStatus:                 cfg.GetStatus,
-		getCaptureReadiness:       cfg.GetCaptureReadiness,
+		getReadiness:              cfg.GetReadiness,
 		testCamera:                cfg.TestCamera,
 		testUpload:                cfg.TestUpload,
 		testAPIBootstrap:          cfg.TestAPIBootstrap,
@@ -988,7 +988,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(status)
 }
 
-// handleReadyz reports capture pipeline readiness. Returns 503 when enabled cameras lack a recent successful capture.
+// handleReadyz reports process-level readiness. Returns 503 when the scheduler is not running.
 // No authentication. For host watchdog and Docker health checks.
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -996,17 +996,17 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.getCaptureReadiness == nil {
+	if s.getReadiness == nil {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]string{
 			"status": "unknown",
-			"detail": "capture readiness not configured",
+			"detail": "readiness not configured",
 		})
 		return
 	}
 
 	// Finish before Docker health timeout (5s) even under load.
-	ok, reason, completed := runReadinessWithTimeout(4*time.Second, s.getCaptureReadiness)
+	ok, reason, completed := runReadinessWithTimeout(4*time.Second, s.getReadiness)
 	body := map[string]interface{}{
 		"status":    "ready",
 		"timestamp": time.Now().UTC().Format(time.RFC3339),
@@ -1077,11 +1077,11 @@ func (s *Server) buildHealthStatus() map[string]interface{} {
 		}
 	}
 
-	if s.getCaptureReadiness != nil {
-		ok, reason := s.getCaptureReadiness()
+	if s.getReadiness != nil {
+		ok, reason := s.getReadiness()
 		if !ok {
 			health["status"] = "unhealthy"
-			appendHealthDetail(health, "capture not ready: "+reason)
+			appendHealthDetail(health, "not ready: "+reason)
 		}
 	}
 

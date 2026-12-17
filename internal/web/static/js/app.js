@@ -57,28 +57,30 @@ const TIMEZONES = [
 /** Default web console listen port (matches bridge default when unset on disk). */
 const DEFAULT_WEB_CONSOLE_PORT = 1229;
 
-const WEB_AUTH_USERNAME_KEY = 'aviationwx_web_username';
-const WEB_AUTH_STORAGE_KEY = 'aviationwx_web_password';
+// Console credentials live in memory only, so no credential is written to
+// sessionStorage or localStorage. A page reload requires signing in again.
+let webUsername = '';
+let webPassword = '';
 
 function getWebUsername() {
-    return sessionStorage.getItem(WEB_AUTH_USERNAME_KEY) || '';
+    return webUsername;
 }
 
 function setWebUsername(username) {
-    sessionStorage.setItem(WEB_AUTH_USERNAME_KEY, String(username));
+    webUsername = String(username);
 }
 
 function getWebPassword() {
-    return sessionStorage.getItem(WEB_AUTH_STORAGE_KEY) || '';
+    return webPassword;
 }
 
 function setWebPassword(password) {
-    sessionStorage.setItem(WEB_AUTH_STORAGE_KEY, String(password));
+    webPassword = String(password);
 }
 
 function clearWebAuth() {
-    sessionStorage.removeItem(WEB_AUTH_USERNAME_KEY);
-    sessionStorage.removeItem(WEB_AUTH_STORAGE_KEY);
+    webUsername = '';
+    webPassword = '';
 }
 
 function isAuthenticated() {
@@ -168,7 +170,7 @@ async function handleLoginSubmit(event) {
     loginInFlight = false;
     if (status >= 200 && status < 300) {
         // Persist credentials only after a successful probe, so a failed attempt
-        // never leaves a half-valid session in sessionStorage.
+        // never leaves a half-valid session behind.
         setWebUsername(username);
         setWebPassword(password);
         hideLoginScreen();
@@ -178,10 +180,9 @@ async function handleLoginSubmit(event) {
             const resolve = loginResolve;
             loginResolve = null;
             resolve();
-        } else {
-            // Re-login after the app was already running (e.g. session expiry).
-            window.location.reload();
         }
+        // If the app was already running (session-expiry re-login), leave it
+        // running; the gated polling resumes and refreshes the data.
     } else if (status === 401) {
         clearWebAuth();
         showLoginError('Invalid username or password');

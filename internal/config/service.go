@@ -361,6 +361,17 @@ func (s *Service) SSHKnownHostsPath() string {
 	return filepath.Join(s.baseDir, "ssh_known_hosts")
 }
 
+// GetWebUsername returns the web console username
+func (s *Service) GetWebUsername() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if s.global.WebConsole == nil || s.global.WebConsole.Username == "" {
+		return "admin"
+	}
+	return s.global.WebConsole.Username
+}
+
 // GetWebPassword returns the web console password
 func (s *Service) GetWebPassword() string {
 	s.mu.RLock()

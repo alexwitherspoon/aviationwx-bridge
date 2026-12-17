@@ -199,6 +199,7 @@ func DefaultSNTP() SNTP {
 type WebConsole struct {
 	Enabled  bool   `json:"enabled,omitempty"`  // Default: true
 	Port     int    `json:"port,omitempty"`     // Default: 1229
+	Username string `json:"username,omitempty"` // Default: "admin"
 	Password string `json:"password,omitempty"` // Default: "aviationwx"
 
 	// Deprecated: use Password instead
@@ -256,6 +257,21 @@ type TimeAuthority struct {
 // IsFirstRun returns true if this appears to be an unconfigured installation
 func (c *Config) IsFirstRun() bool {
 	return len(c.Cameras) == 0
+}
+
+// GetWebUsername returns the web console username with fallback to default
+func (c *Config) GetWebUsername() string {
+	if c.WebConsole == nil {
+		return "admin"
+	}
+	if c.WebConsole.Username != "" {
+		return c.WebConsole.Username
+	}
+	// Check deprecated BasicAuth
+	if c.WebConsole.BasicAuth != nil && c.WebConsole.BasicAuth.Username != "" {
+		return c.WebConsole.BasicAuth.Username
+	}
+	return "admin"
 }
 
 // GetWebPassword returns the web console password with fallback to default

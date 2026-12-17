@@ -232,16 +232,23 @@ func (s *Server) GetMux() *http.ServeMux {
 	return s.mux
 }
 
-// Middleware
+// credentialsValid reports whether the request carries the console username and password.
+func (s *Server) credentialsValid(r *http.Request) bool {
+	username, password, ok := r.BasicAuth()
+	if !ok {
+		return false
+	}
+	// Use constant-time comparison to prevent timing attacks on the password.
+	expectedUsername := s.configService.GetWebUsername()
+	expectedPassword := s.configService.GetWebPassword()
+	userOK := subtle.ConstantTimeCompare([]byte(username), []byte(expectedUsername)) == 1
+	passOK := subtle.ConstantTimeCompare([]byte(password), []byte(expectedPassword)) == 1
+	return userOK && passOK
+}
 
 func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// Check for basic auth
-		_, password, ok := r.BasicAuth()
-		expectedPassword := s.configService.GetWebPassword()
-		// Use constant-time comparison to prevent timing attacks
-		passwordMatch := subtle.ConstantTimeCompare([]byte(password), []byte(expectedPassword)) == 1
-		if !ok || !passwordMatch {
+		if !s.credentialsValid(r) {
 			// Do not set WWW-Authenticate. The console SPA sends Authorization
 			// via fetch and prompts for the password in JS. A Basic challenge
 			// makes browsers show a second username/password dialog when
@@ -264,11 +271,7 @@ func (s *Server) staticMiddleware(fileServer http.Handler) http.HandlerFunc {
 		}
 
 		// All other static files require auth
-		_, password, ok := r.BasicAuth()
-		expectedPassword := s.configService.GetWebPassword()
-		// Use constant-time comparison to prevent timing attacks
-		passwordMatch := subtle.ConstantTimeCompare([]byte(password), []byte(expectedPassword)) == 1
-		if !ok || !passwordMatch {
+		if !s.credentialsValid(r) {
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
 		}

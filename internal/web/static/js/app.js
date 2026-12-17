@@ -112,12 +112,20 @@ function hideLoginError() {
 }
 
 function showLoginScreen() {
+    // Make the app inert so keyboard Tab cannot reach controls hidden behind the
+    // overlay, and move focus into the login form.
+    const app = document.getElementById('app');
+    if (app) app.setAttribute('inert', '');
     const el = document.getElementById('loginScreen');
     if (el) el.style.display = 'flex';
     setSignOutVisible(false);
+    const username = document.getElementById('loginUsername');
+    if (username) username.focus();
 }
 
 function hideLoginScreen() {
+    const app = document.getElementById('app');
+    if (app) app.removeAttribute('inert');
     const el = document.getElementById('loginScreen');
     if (el) el.style.display = 'none';
 }
@@ -1676,7 +1684,11 @@ let refreshFailures = 0;
 
 function startAutoRefresh() {
     const tick = async () => {
-        if (!isAuthenticated()) return;
+        if (!isAuthenticated()) {
+            // Keep the refresh chain alive across sign-out so it resumes on re-login.
+            setTimeout(tick, 5000);
+            return;
+        }
         try {
             if (!(await refreshStatus())) {
                 throw new Error('status refresh failed');

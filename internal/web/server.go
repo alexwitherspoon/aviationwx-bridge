@@ -389,6 +389,17 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		if updates.WebConsole != nil {
+			// Normalize and constrain the username: Basic Auth splits on the first
+			// colon, so a colon breaks login, and leading/trailing spaces would
+			// mismatch the login form's trim.
+			updates.WebConsole.Username = strings.TrimSpace(updates.WebConsole.Username)
+			if strings.Contains(updates.WebConsole.Username, ":") {
+				http.Error(w, "web_console.username cannot contain ':'", http.StatusBadRequest)
+				return
+			}
+		}
+
 		err = s.configService.UpdateGlobal(func(g *config.GlobalSettings) error {
 			// Nested sections first (full replacements from JSON)
 			if updates.Timezone != "" {

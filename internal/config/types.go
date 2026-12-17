@@ -199,7 +199,7 @@ func DefaultSNTP() SNTP {
 type WebConsole struct {
 	Enabled  bool   `json:"enabled,omitempty"`  // Default: true
 	Port     int    `json:"port,omitempty"`     // Default: 1229
-	Username string `json:"username,omitempty"` // Default: "admin"
+	Username string `json:"username,omitempty"` // Default: "admin"; must not contain ':' (Basic Auth splits there)
 	Password string `json:"password,omitempty"` // Default: "aviationwx"
 
 	// Deprecated: use Password instead

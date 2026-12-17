@@ -366,7 +366,7 @@ Each camera has its own upload credentials. SFTP only (protocol "ftps"/"ftp" in 
 |-------|------|---------|-------------|
 | `enabled` | boolean | `true` | Enable web console |
 | `port` | integer | `1229` | Web console port |
-| `username` | string | `"admin"` | Login username |
+| `username` | string | `"admin"` | Login username (must not contain `:`) |
 | `password` | string | `"aviationwx"` | Login password |
 
 ### Upload SSH host key files (not in JSON)

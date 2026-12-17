@@ -82,20 +82,19 @@ function clearWebAuth() {
 }
 
 function isAuthenticated() {
-    return Boolean(getWebUsername() && getWebPassword());
+    const check = window.isConsoleAuthenticated;
+    if (typeof check !== 'function') {
+        return Boolean(getWebUsername() && getWebPassword());
+    }
+    return check(getWebUsername(), getWebPassword());
 }
 
 function authHeaders() {
-    const username = getWebUsername();
-    const password = getWebPassword();
-    if (!username || !password) {
+    const build = window.buildBasicAuthHeaders;
+    if (typeof build !== 'function') {
         return {};
     }
-    const encode = window.encodeBasicAuthHeader;
-    if (!encode) {
-        return {};
-    }
-    return { Authorization: encode(username, password) };
+    return build(getWebUsername(), getWebPassword(), window.encodeBasicAuthHeader);
 }
 
 function showLoginError(message) {
@@ -3220,6 +3219,7 @@ function startSmoothImageRefresh() {
 }
 
 function smoothRefreshImage(cameraId) {
+    if (!isAuthenticated()) return;
     if (!window.shouldRefreshPreview?.(cameraId, lastDisplayedSuccessTime, status)) {
         return;
     }

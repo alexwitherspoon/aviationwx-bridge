@@ -266,6 +266,10 @@ func TestConfigPutWebConsoleWithoutPasswordPreservesPassword(t *testing.T) {
 	if got := server.configService.GetWebPassword(); got != pass {
 		t.Fatalf("password after passwordless PUT = %q, want %q (must not reset to default)", got, pass)
 	}
+	// The username must be unchanged too.
+	if got := server.configService.GetWebUsername(); got != user {
+		t.Fatalf("username after usernameless PUT = %q, want %q", got, user)
+	}
 }
 
 // TestConfigPutPartialUploadSettingsPreservesTimezoneAndWebConsole verifies the settings UI pattern:

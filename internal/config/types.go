@@ -261,17 +261,10 @@ func (c *Config) IsFirstRun() bool {
 
 // GetWebUsername returns the web console username with fallback to default
 func (c *Config) GetWebUsername() string {
-	if c.WebConsole == nil {
+	if c.WebConsole == nil || c.WebConsole.Username == "" {
 		return "admin"
 	}
-	if c.WebConsole.Username != "" {
-		return c.WebConsole.Username
-	}
-	// Check deprecated BasicAuth
-	if c.WebConsole.BasicAuth != nil && c.WebConsole.BasicAuth.Username != "" {
-		return c.WebConsole.BasicAuth.Username
-	}
-	return "admin"
+	return c.WebConsole.Username
 }
 
 // GetWebPassword returns the web console password with fallback to default

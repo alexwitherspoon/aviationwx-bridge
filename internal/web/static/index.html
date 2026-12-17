@@ -503,6 +503,7 @@
 
     <script type="module">
         import { buildCameraConfigFromFormValues, uploadCredentialKey, findConflictingCameraId, slugCameraIdFromName, encodeBasicAuthHeader } from '/js/form-utils.js';
+        import { buildBasicAuthHeaders, isConsoleAuthenticated } from '/js/web-api.js';
         import { shouldRefreshPreview } from '/js/preview-refresh.js';
         import { shouldSkipSettingsHydrate, shouldWarnBeforePageLeave } from '/js/settings-draft.js';
         import { formatObservationAge, formatRawPayload, consumeSSEBuffer, discoverHostValue } from '/js/weather-display.js';
@@ -520,6 +521,8 @@
         window.findConflictingCameraId = findConflictingCameraId;
         window.slugCameraIdFromName = slugCameraIdFromName;
         window.encodeBasicAuthHeader = encodeBasicAuthHeader;
+        window.buildBasicAuthHeaders = buildBasicAuthHeaders;
+        window.isConsoleAuthenticated = isConsoleAuthenticated;
         window.shouldRefreshPreview = shouldRefreshPreview;
         window.shouldSkipSettingsHydrate = shouldSkipSettingsHydrate;
         window.shouldWarnBeforePageLeave = shouldWarnBeforePageLeave;

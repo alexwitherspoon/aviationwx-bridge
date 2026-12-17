@@ -103,6 +103,11 @@ func redactWebConsoleInConfigMap(out map[string]interface{}) {
 	pw, _ := wc["password"].(string)
 	delete(wc, "password")
 	wc["password_set"] = strings.TrimSpace(pw) != ""
+	// The deprecated basic_auth block also carries a password; redact it too.
+	if ba, ok := wc["basic_auth"].(map[string]interface{}); ok {
+		delete(ba, "password")
+		wc["basic_auth"] = ba
+	}
 	out["web_console"] = wc
 }
 

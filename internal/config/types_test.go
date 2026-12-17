@@ -103,15 +103,6 @@ func TestConfig_GetWebUsername(t *testing.T) {
 			},
 			expected: "operator",
 		},
-		{
-			name: "deprecated basic auth username fallback",
-			config: Config{
-				WebConsole: &WebConsole{
-					BasicAuth: &BasicAuth{Username: "legacy"},
-				},
-			},
-			expected: "legacy",
-		},
 	}
 
 	for _, tt := range tests {

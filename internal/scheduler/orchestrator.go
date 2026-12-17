@@ -439,29 +439,16 @@ func (o *Orchestrator) Stop() {
 	o.logger.Info("Orchestrator stopped")
 }
 
-// GetCaptureReadinessPoints returns minimal capture state for /readyz without global queue stats.
-func (o *Orchestrator) GetCaptureReadinessPoints() (running bool, uptime time.Duration, points []CaptureReadinessPoint) {
+// Running reports whether the orchestrator is running: it is constructed and not stopped.
+// It is the lightweight check backing /readyz and does not inspect capture workers. It means
+// "the scheduler exists and was not stopped", so a scheduler whose capture workers all died
+// without stopping the orchestrator still reports running. Start's error return is treated as
+// non-fatal by the caller and does not cancel the context, so a failed start also reports
+// running. Source health is per-source, not part of this check.
+func (o *Orchestrator) Running() bool {
 	o.mu.RLock()
-	running = o.ctx.Err() == nil
-	if !o.startTime.IsZero() {
-		uptime = time.Since(o.startTime)
-	}
-	workers := make(map[string]*CaptureWorker, len(o.captureWorkers))
-	for cameraID, worker := range o.captureWorkers {
-		workers[cameraID] = worker
-	}
-	o.mu.RUnlock()
-
-	points = make([]CaptureReadinessPoint, 0, len(workers))
-	for cameraID, worker := range workers {
-		lastSuccess, interval := worker.GetReadinessPoint()
-		points = append(points, CaptureReadinessPoint{
-			CameraID:    cameraID,
-			Interval:    interval,
-			LastSuccess: lastSuccess,
-		})
-	}
-	return running, uptime, points
+	defer o.mu.RUnlock()
+	return o.ctx.Err() == nil
 }
 
 // GetStatus returns the current orchestrator status.
@@ -542,13 +529,6 @@ type OrchestratorStatus struct {
 	UploadStats      UploadStats            `json:"upload_stats"`
 	GlobalQueueStats queue.GlobalQueueStats `json:"global_queue_stats"`
 	TimeInfo         timepkg.TimeInfo       `json:"time_info"`
-}
-
-// CaptureReadinessPoint is a lightweight capture snapshot for /readyz.
-type CaptureReadinessPoint struct {
-	CameraID    string
-	Interval    time.Duration
-	LastSuccess time.Time
 }
 
 // CameraLastError is the capture error shown in the web console (Message matches UI).

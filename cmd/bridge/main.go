@@ -252,7 +252,7 @@ func main() {
 	bridge.webServer = web.NewServer(web.ServerConfig{
 		ConfigService:             configService,
 		GetStatus:                 bridge.getStatusCached,
-		GetCaptureReadiness:       bridge.getCaptureReadiness,
+		GetReadiness:              bridge.getReadiness,
 		TestCamera:                bridge.testCamera,
 		TestUpload:                bridge.testUpload,
 		TestAPIBootstrap:          bridge.testAPIBootstrap,
@@ -412,7 +412,7 @@ func cameraCaptureInterval(cam config.Camera) time.Duration {
 	return time.Duration(secs) * time.Second
 }
 
-// cameraStaleThreshold returns max(readyzMinStale, 3×capture interval), same formula as /readyz.
+// cameraStaleThreshold returns max(readyzMinStale, 3×capture interval), the stale-worker restart window.
 func cameraStaleThreshold(interval time.Duration) time.Duration {
 	if interval <= 0 {
 		interval = 60 * time.Second
@@ -425,7 +425,7 @@ func cameraStaleThreshold(interval time.Duration) time.Duration {
 	return threshold
 }
 
-// readyzMinStale is the minimum staleness window for /readyz and stale worker restart.
+// readyzMinStale is the minimum staleness window for the stale capture worker restart.
 func readyzMinStale() time.Duration {
 	return envDurationSeconds("AVIATIONWX_READYZ_STALE_SECONDS", 900)
 }
@@ -1346,14 +1346,11 @@ func (b *Bridge) buildStatus() interface{} {
 	return status
 }
 
-// getCaptureReadiness implements /readyz: reports not-ready (503) when enabled cameras have no recent successful capture.
-// Uses AVIATIONWX_READYZ_GRACE_SECONDS (default 600) after orchestrator start before enforcing staleness,
-// and AVIATIONWX_READYZ_STALE_SECONDS (default 900) as a minimum staleness window; per-camera threshold is
-// max(stale, 3*capture interval) so long-interval cameras are not flagged incorrectly.
-func (b *Bridge) getCaptureReadiness() (bool, string) {
-	grace := envDurationSeconds("AVIATIONWX_READYZ_GRACE_SECONDS", 600)
-	minStale := readyzMinStale()
-
+// getReadiness implements /readyz as process-level readiness: ready when the scheduler is
+// running and serving. Camera and weather staleness are per-source status in /api/status, not
+// readiness gates; the workers retry on their own, so a down source never marks the whole
+// bridge not-ready or triggers a container restart.
+func (b *Bridge) getReadiness() (bool, string) {
 	if b.orchestrator == nil {
 		hasEnabled := false
 		for _, c := range b.configService.ListCameras() {
@@ -1365,23 +1362,7 @@ func (b *Bridge) getCaptureReadiness() (bool, string) {
 		return readinessWithNilOrchestrator(hasEnabled)
 	}
 
-	running, uptime, points := b.orchestrator.GetCaptureReadinessPoints()
-	orch := scheduler.OrchestratorStatus{
-		Running:     running,
-		Uptime:      uptime,
-		CameraCount: len(points),
-		CameraStats: make([]scheduler.CameraStatus, len(points)),
-	}
-	for i, p := range points {
-		orch.CameraStats[i] = scheduler.CameraStatus{
-			CameraID: p.CameraID,
-			CaptureStats: scheduler.CaptureStats{
-				Interval: p.Interval,
-			},
-			LastSuccess: p.LastSuccess,
-		}
-	}
-	return evalCaptureReadiness(grace, minStale, orch, time.Now())
+	return evalProcessReadiness(scheduler.OrchestratorStatus{Running: b.orchestrator.Running()})
 }
 
 func envDurationSeconds(key string, defaultSec int) time.Duration {

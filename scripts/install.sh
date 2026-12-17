@@ -367,7 +367,7 @@ StandardError=journal
 WantedBy=multi-user.target
 EOF
 
-    # Capture-restart timer (/readyz 503 → container restart when capture is stale)
+    # Capture-restart timer (/readyz 503 → container restart when the scheduler is not running)
     cat > /etc/systemd/system/aviationwx-capture-restart.timer << 'EOF'
 [Unit]
 Description=AviationWX.org Bridge Capture Restart Check

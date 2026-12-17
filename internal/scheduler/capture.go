@@ -174,13 +174,6 @@ func (w *CaptureWorker) GetState() CameraState {
 	return *w.state
 }
 
-// GetReadinessPoint returns capture timing fields for /readyz without touching the queue.
-func (w *CaptureWorker) GetReadinessPoint() (lastSuccess time.Time, interval time.Duration) {
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-	return w.state.LastSuccess, w.interval
-}
-
 // GetStats returns capture statistics
 func (w *CaptureWorker) GetStats() CaptureStats {
 	w.mu.RLock()

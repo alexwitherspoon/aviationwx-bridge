@@ -49,7 +49,7 @@ The supervised install needs a Linux host with Docker and systemd (Raspberry Pi 
 
 - **Web Console**: `http://<device-ip>:1229`
 - **Default Password**: `aviationwx` (change immediately!)
-- **Health Check**: `http://<device-ip>:1229/readyz` (capture readiness; `/healthz` for process-level status)
+- **Health Check**: `http://<device-ip>:1229/readyz` (process readiness; `/healthz` for aggregated status)
 
 ### Network exposure
 
@@ -82,11 +82,19 @@ Install enables layered recovery instead of a blind daily container restart:
 
 | Mechanism | Interval | Action |
 |-----------|----------|--------|
-| **Watchdog** | Every 1 min | NTP/network/Docker fixes; restarts **exited** container; runs capture-restart for `/readyz` failures (Docker **unhealthy** uses same rate limits, ~5 min to restart on 503) |
+| **Watchdog** | Every 1 min | NTP/network/Docker fixes; restarts **exited** container; runs capture-restart on process-level `/readyz` failures (Docker **unhealthy** uses same rate limits, ~5 min to restart on 503) |
 | **Capture-restart timer** | Every 5 min | Same script as watchdog backup; slower streak accumulation (~25 min to restart on 503) |
 | **Bridge (in-process)** | Continuous | Queue resume after drain/space recovery; hourly SFTP probe per empty camera queue; camera retry/restart every 15 min |
 
-Docker health checks use **`/readyz`** so an alive but non-capturing container is unhealthy.
+Docker health checks use **`/readyz`** for process-level readiness. A down camera or weather
+source does not mark the container unhealthy; the workers retry on their own and source health
+is reported per source in `/api/status` and the console. The container is unhealthy only when
+the scheduler is not running, or the app is hung or unreachable.
+
+For fleet-level capture health, the outbound health heartbeat carries per-subsystem status: the
+cameras subsystem degrades when any source is backing off or errored. `/readyz` is process-only,
+so a monitor that watches only `/readyz` or Docker health will not see a camera outage. Alert on
+the heartbeat's camera subsystem, or per-source `/api/status`, for source-level failures.
 
 Do not add a nightly container restart cron unless you have a specific ops reason; capture-restart targets stale state without disrupting healthy sites.
 
@@ -272,12 +280,12 @@ aviationwx.yourdomain.com {
 
 | Endpoint | Purpose |
 |----------|---------|
-| `/readyz` | Capture readiness (Docker health check; 503 when stale) |
-| `/healthz` | Process and orchestrator status (503 when capture not ready) |
+| `/readyz` | Process readiness (Docker health check; 503 when the scheduler is not running) |
+| `/healthz` | Process and orchestrator status (503 when the scheduler is not running) |
 | `/api/status` | Detailed system status (JSON) |
 
 ```bash
-# Capture readiness (matches Docker HEALTHCHECK)
+# Process readiness (matches Docker HEALTHCHECK)
 curl -s -o /dev/null -w "%{http_code}\n" http://localhost:1229/readyz
 
 # Process health

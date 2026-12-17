@@ -1410,7 +1410,7 @@ function updateCameraOverview() {
             </div>
             <div class="camera-info">
                 <div class="camera-name">${escapeHtml(cam.name)}</div>
-                <div class="camera-meta">${cam.type} • ${cam.capture_interval_seconds}s interval</div>
+                <div class="camera-meta">${escapeHtml(cam.type)} • ${cam.capture_interval_seconds}s interval</div>
                 <div class="camera-status-info">${nextCaptureInfo} ${statusBadge}</div>
             </div>
             <div class="camera-status">
@@ -1610,7 +1610,7 @@ function buildCameraCardDetails(cam) {
     return `
         <div class="detail-row">
             <span class="label">Type</span>
-            <span class="value">${cam.type}</span>
+            <span class="value">${escapeHtml(cam.type)}</span>
         </div>
         <div class="detail-row">
             <span class="label">Capture Interval</span>
@@ -1822,7 +1822,7 @@ function getCameraFormHtml(cam = null) {
                 <div class="form-group">
                     <label for="camName">Display Name</label>
                     <input type="text" id="camName" class="form-control" required
-                           value="${cam?.name || ''}"
+                           value="${escapeHtml(cam?.name || '')}"
                            placeholder="e.g., KORD West Camera">
                     <p class="form-help">
                         ${isEdit
@@ -1846,14 +1846,14 @@ function getCameraFormHtml(cam = null) {
                     <div class="form-group">
                         <label for="camSnapshotUrl">Snapshot URL</label>
                         <input type="url" id="camSnapshotUrl" class="form-control" 
-                               value="${cam?.snapshot_url || ''}"
+                               value="${escapeHtml(cam?.snapshot_url || '')}"
                                placeholder="http://192.168.1.100/snapshot.jpg">
                     </div>
                     <div class="form-row">
                         <div class="form-group">
                             <label for="camAuthUser">Camera Username</label>
                             <input type="text" id="camAuthUser" class="form-control" 
-                                   value="${cam?.auth?.username || ''}"
+                                   value="${escapeHtml(cam?.auth?.username || '')}"
                                    placeholder="admin">
                         </div>
                         <div class="form-group">
@@ -1868,14 +1868,14 @@ function getCameraFormHtml(cam = null) {
                     <div class="form-group">
                         <label for="camRtspUrl">RTSP URL</label>
                         <input type="text" id="camRtspUrl" class="form-control" 
-                               value="${cam?.rtsp?.url || ''}"
+                               value="${escapeHtml(cam?.rtsp?.url || '')}"
                                placeholder="rtsp://192.168.1.100:554/stream">
                     </div>
                     <div class="form-row">
                         <div class="form-group">
                             <label for="camRtspUser">RTSP Username</label>
                             <input type="text" id="camRtspUser" class="form-control" 
-                                   value="${cam?.rtsp?.username || ''}"
+                                   value="${escapeHtml(cam?.rtsp?.username || '')}"
                                    placeholder="admin">
                         </div>
                         <div class="form-group">
@@ -1890,7 +1890,7 @@ function getCameraFormHtml(cam = null) {
                     <div class="form-group">
                         <label for="camOnvifEndpoint">ONVIF Endpoint</label>
                         <input type="text" id="camOnvifEndpoint" class="form-control" 
-                               value="${cam?.onvif?.endpoint || ''}"
+                               value="${escapeHtml(cam?.onvif?.endpoint || '')}"
                                placeholder="http://192.168.1.100/onvif/device_service">
                         <small>Full ONVIF device service URL</small>
                     </div>
@@ -1898,7 +1898,7 @@ function getCameraFormHtml(cam = null) {
                         <div class="form-group">
                             <label for="camOnvifUser">ONVIF Username</label>
                             <input type="text" id="camOnvifUser" class="form-control" 
-                                   value="${cam?.onvif?.username || ''}"
+                                   value="${escapeHtml(cam?.onvif?.username || '')}"
                                    placeholder="admin">
                         </div>
                         <div class="form-group">
@@ -1910,7 +1910,7 @@ function getCameraFormHtml(cam = null) {
                     <div class="form-group">
                         <label for="camOnvifProfile">Profile Token (optional)</label>
                         <input type="text" id="camOnvifProfile" class="form-control" 
-                               value="${cam?.onvif?.profile_token || ''}"
+                               value="${escapeHtml(cam?.onvif?.profile_token || '')}"
                                placeholder="profile_1">
                         <small>Leave empty to use default profile</small>
                     </div>
@@ -2018,7 +2018,7 @@ function getCameraFormHtml(cam = null) {
                 <div class="form-group">
                     <label for="uploadBasePath">Upload Directory</label>
                     <input type="text" id="uploadBasePath" class="form-control" 
-                           value="${cam?.upload?.base_path || '/files'}"
+                           value="${escapeHtml(cam?.upload?.base_path || '/files')}"
                            placeholder="/files">
                     <p class="form-help">SFTP base directory for uploads (default: /files)</p>
                 </div>

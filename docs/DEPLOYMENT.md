@@ -48,7 +48,7 @@ The supervised install needs a Linux host with Docker and systemd (Raspberry Pi 
 ### After Installation
 
 - **Web Console**: `http://<device-ip>:1229`
-- **Default Password**: `aviationwx` (change immediately!)
+- **Default Username / Password**: `admin` / `aviationwx` (change immediately!)
 - **Health Check**: `http://<device-ip>:1229/readyz` (process readiness; `/healthz` for aggregated status)
 
 ### Network exposure
@@ -197,7 +197,7 @@ Do not mount the Docker socket into the bridge container to enable in-container 
 ### Initial Setup
 
 1. Open web console at `http://<ip>:1229`
-2. Log in with default password (`aviationwx`)
+2. Log in with default username/password (`admin` / `aviationwx`)
 3. **Change the password immediately**
 4. Set your timezone
 5. Add cameras with their SFTP credentials

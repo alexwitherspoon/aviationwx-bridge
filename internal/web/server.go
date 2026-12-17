@@ -390,6 +390,16 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 				g.Timezone = updates.Timezone
 			}
 			if updates.WebConsole != nil {
+				// The GET snapshot redacts the password, so a PUT that omits it
+				// must keep the current value rather than reset to the default.
+				if g.WebConsole != nil {
+					if updates.WebConsole.Password == "" {
+						updates.WebConsole.Password = g.WebConsole.Password
+					}
+					if updates.WebConsole.Username == "" {
+						updates.WebConsole.Username = g.WebConsole.Username
+					}
+				}
 				g.WebConsole = updates.WebConsole
 			}
 			if updates.Global != nil {

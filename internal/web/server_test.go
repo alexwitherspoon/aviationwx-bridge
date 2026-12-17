@@ -246,6 +246,28 @@ func TestConfigGetRedactsWebConsolePassword(t *testing.T) {
 	}
 }
 
+func TestConfigPutWebConsoleWithoutPasswordPreservesPassword(t *testing.T) {
+	server := testServerWithAuth(t, ServerConfig{})
+	user := server.configService.GetWebUsername()
+	pass := server.configService.GetWebPassword()
+
+	// PUT web_console without a password, as a round-trip of the redacted GET snapshot would.
+	body := `{"web_console":{"enabled":true}}`
+	req := httptest.NewRequest(http.MethodPut, "/api/config", bytes.NewBufferString(body))
+	req.SetBasicAuth(user, pass)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	server.GetMux().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT status = %d body=%s", w.Code, w.Body.String())
+	}
+
+	// The stored password must be unchanged, not reset to the default.
+	if got := server.configService.GetWebPassword(); got != pass {
+		t.Fatalf("password after passwordless PUT = %q, want %q (must not reset to default)", got, pass)
+	}
+}
+
 // TestConfigPutPartialUploadSettingsPreservesTimezoneAndWebConsole verifies the settings UI pattern:
 // PUT only top-level upload/limit fields without resending nested objects or timezone.
 func TestConfigPutPartialUploadSettingsPreservesTimezoneAndWebConsole(t *testing.T) {

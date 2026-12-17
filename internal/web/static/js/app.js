@@ -57,7 +57,16 @@ const TIMEZONES = [
 /** Default web console listen port (matches bridge default when unset on disk). */
 const DEFAULT_WEB_CONSOLE_PORT = 1229;
 
+const WEB_AUTH_USERNAME_KEY = 'aviationwx_web_username';
 const WEB_AUTH_STORAGE_KEY = 'aviationwx_web_password';
+
+function getWebUsername() {
+    return sessionStorage.getItem(WEB_AUTH_USERNAME_KEY) || '';
+}
+
+function setWebUsername(username) {
+    sessionStorage.setItem(WEB_AUTH_USERNAME_KEY, String(username));
+}
 
 function getWebPassword() {
     return sessionStorage.getItem(WEB_AUTH_STORAGE_KEY) || '';
@@ -67,40 +76,149 @@ function setWebPassword(password) {
     sessionStorage.setItem(WEB_AUTH_STORAGE_KEY, String(password));
 }
 
-function clearWebPassword() {
+function clearWebAuth() {
+    sessionStorage.removeItem(WEB_AUTH_USERNAME_KEY);
     sessionStorage.removeItem(WEB_AUTH_STORAGE_KEY);
 }
 
+function isAuthenticated() {
+    return Boolean(getWebUsername() && getWebPassword());
+}
+
 function authHeaders() {
+    const username = getWebUsername();
     const password = getWebPassword();
-    if (!password) {
+    if (!username || !password) {
         return {};
     }
     const encode = window.encodeBasicAuthHeader;
     if (!encode) {
         return {};
     }
-    return { Authorization: encode('admin', password) };
+    return { Authorization: encode(username, password) };
 }
 
-async function promptForWebPassword() {
-    const entered = window.prompt('Web console password:', 'aviationwx');
-    if (entered === null) {
-        return false;
+function showLoginError(message) {
+    const el = document.getElementById('loginError');
+    if (!el) return;
+    el.textContent = message;
+    el.style.display = 'block';
+}
+
+function hideLoginError() {
+    const el = document.getElementById('loginError');
+    if (el) el.style.display = 'none';
+}
+
+function showLoginScreen() {
+    const el = document.getElementById('loginScreen');
+    if (el) el.style.display = 'flex';
+    setSignOutVisible(false);
+}
+
+function hideLoginScreen() {
+    const el = document.getElementById('loginScreen');
+    if (el) el.style.display = 'none';
+}
+
+function setSignOutVisible(visible) {
+    const el = document.getElementById('signOutLink');
+    if (el) el.style.display = visible ? 'inline' : 'none';
+}
+
+/** Probe the console auth with entered credentials. Returns the HTTP status (0 on network error). */
+async function probeAuthWith(username, password) {
+    try {
+        const encode = window.encodeBasicAuthHeader;
+        const headers = encode ? { Authorization: encode(username, password) } : {};
+        const res = await fetch('/api/status', {
+            credentials: 'same-origin',
+            headers,
+        });
+        return res.status;
+    } catch {
+        return 0;
     }
-    setWebPassword(entered);
-    return true;
+}
+
+let loginResolve = null;
+
+/** Show the login form and resolve only after a successful sign-in. */
+function showLoginAndWait() {
+    showLoginScreen();
+    hideLoginError();
+    return new Promise((resolve) => {
+        loginResolve = resolve;
+    });
+}
+
+let loginInFlight = false;
+
+async function handleLoginSubmit(event) {
+    event.preventDefault();
+    if (loginInFlight) return;
+    const username = document.getElementById('loginUsername').value.trim();
+    const password = document.getElementById('loginPassword').value;
+    if (!username || !password) {
+        showLoginError('Enter a username and password');
+        return;
+    }
+    loginInFlight = true;
+    hideLoginError();
+    const status = await probeAuthWith(username, password);
+    loginInFlight = false;
+    if (status >= 200 && status < 300) {
+        // Persist credentials only after a successful probe, so a failed attempt
+        // never leaves a half-valid session in sessionStorage.
+        setWebUsername(username);
+        setWebPassword(password);
+        hideLoginScreen();
+        setSignOutVisible(true);
+        document.getElementById('loginPassword').value = '';
+        if (loginResolve) {
+            const resolve = loginResolve;
+            loginResolve = null;
+            resolve();
+        } else {
+            // Re-login after the app was already running (e.g. session expiry).
+            window.location.reload();
+        }
+    } else if (status === 401) {
+        clearWebAuth();
+        showLoginError('Invalid username or password');
+    } else {
+        clearWebAuth();
+        showLoginError('Could not reach the console. Check the connection.');
+    }
+}
+
+function initLoginForm() {
+    const form = document.getElementById('loginForm');
+    if (form) {
+        form.addEventListener('submit', handleLoginSubmit);
+    }
+}
+
+function initSignOut() {
+    const el = document.getElementById('signOutLink');
+    if (el) {
+        el.addEventListener('click', (e) => {
+            e.preventDefault();
+            logout();
+        });
+    }
 }
 
 async function ensureAuth() {
-    if (getWebPassword()) {
+    if (getWebUsername() && getWebPassword()) {
+        setSignOutVisible(true);
         return;
     }
-    await promptForWebPassword();
+    await showLoginAndWait();
 }
 
-/** fetch with Basic Auth; on 401 clears cached password, re-prompts, and retries once. */
-async function fetchWithAuth(url, options = {}, retried = false) {
+/** fetch with Basic Auth; on 401 clears cached creds and shows the login form. */
+async function fetchWithAuth(url, options = {}) {
     const response = await fetch(url, {
         ...options,
         credentials: 'same-origin',
@@ -109,13 +227,18 @@ async function fetchWithAuth(url, options = {}, retried = false) {
             ...authHeaders(),
         },
     });
-    if (response.status === 401 && !retried) {
-        clearWebPassword();
-        if (await promptForWebPassword()) {
-            return fetchWithAuth(url, options, true);
-        }
+    if (response.status === 401) {
+        clearWebAuth();
+        showLoginScreen();
+        showLoginError('Your session expired. Sign in again.');
     }
     return response;
+}
+
+function logout() {
+    clearWebAuth();
+    showLoginScreen();
+    hideLoginError();
 }
 
 /** Object URLs for camera preview <img> tags (Authorization cannot be sent on img src). */
@@ -194,6 +317,8 @@ function hydratePreviewImages() {
 document.addEventListener('DOMContentLoaded', async () => {
     setupNavigation();
     populateTimezones();
+    initLoginForm();
+    initSignOut();
     await ensureAuth();
     await refreshStatus();
     await loadConfig();
@@ -1551,6 +1676,7 @@ let refreshFailures = 0;
 
 function startAutoRefresh() {
     const tick = async () => {
+        if (!isAuthenticated()) return;
         try {
             if (!(await refreshStatus())) {
                 throw new Error('status refresh failed');
@@ -2963,7 +3089,7 @@ let maxLogLines = 500;
 function startLiveLogs() {
     // Poll Docker logs every 2 seconds
     setInterval(async () => {
-        if (logsPaused) return;
+        if (logsPaused || !isAuthenticated()) return;
         
         try {
             const response = await fetchWithAuth('/api/logs?tail=100');
@@ -3064,9 +3190,11 @@ document.addEventListener('keydown', (e) => {
     }
 });
 
-// Periodic refresh
+// Periodic refresh (skipped while not authenticated so it cannot 401-storm the login screen)
 setInterval(async () => {
-    await refreshStatus();
+    if (isAuthenticated()) {
+        await refreshStatus();
+    }
 }, 30000);
 
 // Smooth image refresh: only when a new successful capture exists (last_success changed)

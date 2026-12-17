@@ -176,9 +176,10 @@ async function handleLoginSubmit(event) {
     hideLoginError();
     const status = await probeAuthWith(username, password);
     loginInFlight = false;
-    if (status >= 200 && status < 300) {
-        // Persist credentials only after a successful probe, so a failed attempt
-        // never leaves a half-valid session behind.
+    if (status !== 401 && status > 0) {
+        // Any response other than 401 means the server accepted the credentials;
+        // a degraded status (e.g. 503) must not block console access. Persist
+        // only after the probe so a failed attempt leaves nothing behind.
         setWebUsername(username);
         setWebPassword(password);
         hideLoginScreen();
@@ -245,8 +246,9 @@ async function fetchWithAuth(url, options = {}) {
 
 function logout() {
     clearWebAuth();
-    showLoginScreen();
-    hideLoginError();
+    // Reload to a clean unauthenticated state so no rendered data, previews, or
+    // in-flight state survive on the tab.
+    window.location.reload();
 }
 
 /** Object URLs for camera preview <img> tags (Authorization cannot be sent on img src). */
@@ -2319,6 +2321,7 @@ async function saveWebSettings() {
     try {
         // Handler replaces web_console wholesale; merge with GET snapshot so listen port is not cleared.
         const wc = { ...((config && config.web_console) || {}) };
+        delete wc.username; // The password form must not rewrite the username.
         if (!wc.port || wc.port <= 0) {
             wc.port = DEFAULT_WEB_CONSOLE_PORT;
         }

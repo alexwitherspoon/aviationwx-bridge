@@ -590,6 +590,26 @@ func TestGetWebPassword(t *testing.T) {
 	}
 }
 
+func TestGetWebCredentials(t *testing.T) {
+	tmpDir := t.TempDir()
+	svc, _ := NewService(tmpDir)
+
+	user, pass := svc.GetWebCredentials()
+	if user != "admin" || pass != "aviationwx" {
+		t.Errorf("defaults: got (%q,%q), want (admin,aviationwx)", user, pass)
+	}
+
+	svc.UpdateGlobal(func(g *GlobalSettings) error {
+		g.WebConsole.Username = "operator"
+		g.WebConsole.Password = "s3cret"
+		return nil
+	})
+	user, pass = svc.GetWebCredentials()
+	if user != "operator" || pass != "s3cret" {
+		t.Errorf("custom: got (%q,%q), want (operator,s3cret)", user, pass)
+	}
+}
+
 func TestGetWebPort(t *testing.T) {
 	tmpDir := t.TempDir()
 	svc, _ := NewService(tmpDir)

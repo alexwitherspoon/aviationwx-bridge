@@ -255,24 +255,36 @@ func (s *Server) GetMux() *http.ServeMux {
 }
 
 // credentialsValid reports whether the request carries the console username and password.
+// Both expected values come from a single config snapshot so a check never combines a
+// username and password from different revisions.
 func (s *Server) credentialsValid(r *http.Request) bool {
 	username, password, ok := r.BasicAuth()
 	if !ok {
 		return false
 	}
+	expectedUsername, expectedPassword := s.configService.GetWebCredentials()
 	// Use constant-time comparison to prevent timing attacks on the password.
-	expectedUsername := s.configService.GetWebUsername()
-	expectedPassword := s.configService.GetWebPassword()
 	userOK := subtle.ConstantTimeCompare([]byte(username), []byte(expectedUsername)) == 1
 	passOK := subtle.ConstantTimeCompare([]byte(password), []byte(expectedPassword)) == 1
 	return userOK && passOK
+}
+
+// sanitizeLogValue removes control characters from a caller-supplied value so it
+// cannot inject fake records into the log stream.
+func sanitizeLogValue(v string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, v)
 }
 
 func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !s.credentialsValid(r) {
 			username, _, _ := r.BasicAuth()
-			s.log.Warn("web console auth failed", "username", username, "remote", r.RemoteAddr)
+			s.log.Warn("web console auth failed", "username", sanitizeLogValue(username), "remote", r.RemoteAddr)
 			// Do not set WWW-Authenticate. The console SPA sends Authorization
 			// via fetch and prompts for the password in JS. A Basic challenge
 			// makes browsers show a second username/password dialog when

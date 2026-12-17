@@ -172,10 +172,10 @@ func runSetWebPassword(args []string) int {
 	gs.WebConsole.PasswordHash = string(h)
 	gs.WebConsole.Password = ""
 
-	// Keep a backup of the original, then write atomically so a failed or partial
-	// write never leaves the live config corrupt.
+	// Keep an atomic backup of the original, then write atomically so a failed or
+	// partial write never leaves the live config or its backup corrupt.
 	if readErr == nil {
-		if err := os.WriteFile(globalPath+".bak", original, 0600); err != nil {
+		if err := writeFileAtomic(globalPath+".bak", original); err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: could not backup global config: %v\n", err)
 		}
 	}

@@ -516,6 +516,9 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "web_console.username cannot contain ':'", http.StatusBadRequest)
 				return
 			}
+			// Trim the password so a variant like " aviationwx " cannot slip past the
+			// default check and reopen the forced-change gate under a new value.
+			updates.WebConsole.Password = strings.TrimSpace(updates.WebConsole.Password)
 			if updates.WebConsole.Password == "aviationwx" {
 				http.Error(w, "web_console.password must differ from the default", http.StatusBadRequest)
 				return

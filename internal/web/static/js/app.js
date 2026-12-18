@@ -255,6 +255,17 @@ function logout() {
     window.location.reload();
 }
 
+/** Build the web_console PUT payload for a password change. Shared by the settings
+ *  form and the forced first-use change so both stay in lockstep. */
+function buildWebConsolePayload(password) {
+    const wc = { ...((config && config.web_console) || {}) };
+    delete wc.username; // The password form must not rewrite the username.
+    if (!wc.port || wc.port <= 0) {
+        wc.port = DEFAULT_WEB_CONSOLE_PORT;
+    }
+    return { ...wc, enabled: true, password };
+}
+
 function showForcePasswordScreen() {
     const app = document.getElementById('app');
     if (app) app.setAttribute('inert', '');
@@ -312,16 +323,9 @@ async function saveForcedPassword(event) {
         return;
     }
     try {
-        const wc = { ...((config && config.web_console) || {}) };
-        delete wc.username; // The password form must not rewrite the username.
-        if (!wc.port || wc.port <= 0) {
-            wc.port = DEFAULT_WEB_CONSOLE_PORT;
-        }
         await api('/config', {
             method: 'PUT',
-            body: JSON.stringify({
-                web_console: { ...wc, enabled: true, password },
-            }),
+            body: JSON.stringify({ web_console: buildWebConsolePayload(password) }),
         });
         document.getElementById('forcePassword').value = '';
         document.getElementById('forcePasswordConfirm').value = '';
@@ -2413,20 +2417,9 @@ async function saveWebSettings() {
 
     try {
         // Handler replaces web_console wholesale; merge with GET snapshot so listen port is not cleared.
-        const wc = { ...((config && config.web_console) || {}) };
-        delete wc.username; // The password form must not rewrite the username.
-        if (!wc.port || wc.port <= 0) {
-            wc.port = DEFAULT_WEB_CONSOLE_PORT;
-        }
         await api('/config', {
             method: 'PUT',
-            body: JSON.stringify({
-                web_console: {
-                    ...wc,
-                    enabled: true,
-                    password: password,
-                },
-            }),
+            body: JSON.stringify({ web_console: buildWebConsolePayload(password) }),
         });
         document.getElementById('webPassword').value = '';
         webConsoleDirty = false;

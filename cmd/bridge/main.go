@@ -164,6 +164,12 @@ func runSetWebPassword(args []string) int {
 	if gs.WebConsole == nil {
 		gs.WebConsole = &config.WebConsole{}
 	}
+	// Keep the web PUT and this recovery CLI in lockstep: a reset back to the shipped
+	// default would re-arm the forced-change gate, so reject it here too.
+	if strings.TrimSpace(args[0]) == "aviationwx" {
+		fmt.Fprintln(os.Stderr, "set-web-password: password must differ from the default")
+		return 1
+	}
 	h, err := bcrypt.GenerateFromPassword([]byte(args[0]), bcrypt.DefaultCost)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "set-web-password: %v\n", err)

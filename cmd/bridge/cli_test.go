@@ -61,6 +61,27 @@ func TestRunSetWebPasswordUsage(t *testing.T) {
 	}
 }
 
+func TestRunSetWebPasswordRejectsDefault(t *testing.T) {
+	tmpDir := t.TempDir()
+	initial := `{"version":2,"timezone":"UTC","web_console":{"enabled":true}}`
+	if err := os.WriteFile(filepath.Join(tmpDir, "global.json"), []byte(initial), 0644); err != nil {
+		t.Fatalf("write global.json: %v", err)
+	}
+	t.Setenv("AVIATIONWX_CONFIG_DIR", tmpDir)
+
+	if code := runSetWebPassword([]string{"aviationwx"}); code != 1 {
+		t.Fatalf("resetting to the default exit = %d, want 1", code)
+	}
+	// The file must be left untouched so the existing password is preserved.
+	data, err := os.ReadFile(filepath.Join(tmpDir, "global.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != initial {
+		t.Fatal("the rejected reset must not have modified global.json")
+	}
+}
+
 func TestRunSetWebPasswordRefusesCorruptConfig(t *testing.T) {
 	tmpDir := t.TempDir()
 	// A corrupt global.json must not be overwritten by the recovery CLI.

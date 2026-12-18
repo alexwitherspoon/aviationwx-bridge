@@ -49,7 +49,8 @@ func TestGetCameraUploadState(t *testing.T) {
 
 	hostKeyErr := errors.New("ssh host key mismatch for upload.aviationwx.org:2222 (got SHA256:a, want SHA256:b)")
 	before := time.Now()
-	w.recordFailure("cam1", hostKeyErr)
+	failState := w.currentState(t, "cam1")
+	w.recordFailure("cam1", failState, hostKeyErr)
 
 	st := w.GetCameraUploadState("cam1")
 	if st.LastFailureClass != "host_key_mismatch" {
@@ -73,7 +74,7 @@ func TestGetCameraUploadState(t *testing.T) {
 	if err != nil || len(imgs) != 1 {
 		t.Fatalf("Peek: %v (n=%d)", err, len(imgs))
 	}
-	w.uploadWithRetry("cam1", &mockUploader{}, imgs[0], "test/cam1")
+	w.uploadWithRetry("cam1", failState, &mockUploader{}, imgs[0], "test/cam1")
 
 	if st = w.GetCameraUploadState("cam1"); st.LastAttempt.IsZero() {
 		t.Fatal("LastAttempt not recorded after a funnel attempt")
@@ -138,8 +139,9 @@ func TestGetCameraUploadStateAuthFailure(t *testing.T) {
 	w := NewUploadWorker(UploadWorkerConfig{})
 	w.AddQueue("cam1", q, CameraConfig{ID: "cam1", RemotePath: "test/cam1"}, &mockUploader{})
 
-	w.recordFailure("cam1", errors.New("ssh: unable to authenticate, no successful auth method was used"))
-	w.handleAuthFailure("cam1")
+	failState := w.currentState(t, "cam1")
+	w.recordFailure("cam1", failState, errors.New("ssh: unable to authenticate, no successful auth method was used"))
+	w.handleAuthFailure("cam1", failState)
 
 	if st := w.GetCameraUploadState("cam1"); st.LastFailureClass != "auth_failed" {
 		t.Fatalf("class = %q, want auth_failed", st.LastFailureClass)
@@ -198,7 +200,7 @@ func TestSuccessDoesNotClearFailureState(t *testing.T) {
 	w := NewUploadWorker(UploadWorkerConfig{})
 	w.AddQueue("cam1", q, CameraConfig{ID: "cam1", RemotePath: "test/cam1"}, &mockUploader{})
 
-	w.recordFailure("cam1", errors.New("ssh host key mismatch for upload.aviationwx.org:2222"))
+	w.recordFailure("cam1", w.currentState(t, "cam1"), errors.New("ssh host key mismatch for upload.aviationwx.org:2222"))
 	w.recordSuccess()
 
 	st := w.GetCameraUploadState("cam1")

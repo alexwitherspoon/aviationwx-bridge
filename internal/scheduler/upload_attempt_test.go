@@ -38,7 +38,7 @@ func TestUploadWithRetryRecordsAttempt(t *testing.T) {
 	}
 
 	var (
-		mu      sync.Mutex
+		mu       sync.Mutex
 		attempts []string
 	)
 	worker := NewUploadWorker(UploadWorkerConfig{
@@ -61,7 +61,7 @@ func TestUploadWithRetryRecordsAttempt(t *testing.T) {
 	}
 
 	before := time.Now()
-	worker.uploadWithRetry("cam1", &mockUploader{}, imgs[0], "test/cam1")
+	worker.uploadWithRetry("cam1", worker.currentState(t, "cam1"), &mockUploader{}, imgs[0], "test/cam1")
 
 	worker.mu.RLock()
 	attempt := worker.cameraFailures["cam1"].lastAttempt

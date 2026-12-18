@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"testing"
 )
 
 // mockCamera is a mock camera for testing
@@ -46,4 +47,17 @@ func (p *panicUploader) Upload(remotePath string, data []byte) error {
 
 func (p *panicUploader) TestConnection() error {
 	return nil
+}
+
+// currentState returns the per-camera state object a scheduled operation
+// would have captured for cameraID.
+func (w *UploadWorker) currentState(t *testing.T, cameraID string) *uploadFailureState {
+	t.Helper()
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	st := w.cameraFailures[cameraID]
+	if st == nil {
+		t.Fatalf("no failure state for %s", cameraID)
+	}
+	return st
 }

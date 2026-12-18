@@ -67,10 +67,10 @@ func TestRecordFailureReportsFingerprint(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			cap := &noteCapture{}
 			w := NewUploadWorker(UploadWorkerConfig{NoteError: cap.note})
-			// AddQueue seeds cameraFailures in the live path; recordFailure
-			// indexes it directly, so seed the same way here.
+			// AddQueue seeds cameraFailures in the live path; pass the
+			// seeded state, as a scheduled task would.
 			w.cameraFailures["cam1"] = &uploadFailureState{}
-			w.recordFailure("cam1", tt.err)
+			w.recordFailure("cam1", w.cameraFailures["cam1"], tt.err)
 
 			i, msg := cap.find(tt.want)
 			if i < 0 {
@@ -86,7 +86,7 @@ func TestRecordFailureReportsFingerprint(t *testing.T) {
 func TestRecordFailureWithoutCallbackIsSafe(t *testing.T) {
 	w := NewUploadWorker(UploadWorkerConfig{})
 	w.cameraFailures["cam1"] = &uploadFailureState{}
-	w.recordFailure("cam1", errors.New("boom"))
+	w.recordFailure("cam1", w.cameraFailures["cam1"], errors.New("boom"))
 }
 
 // The callback must run after w.mu is released: stats consumers take the
@@ -105,7 +105,7 @@ func TestRecordFailureCallbackRunsOutsideLock(t *testing.T) {
 	}
 	done := make(chan struct{})
 	go func() {
-		w.recordFailure("cam1", errors.New("boom"))
+		w.recordFailure("cam1", nil, errors.New("boom"))
 		close(done)
 	}()
 	select {
@@ -115,13 +115,14 @@ func TestRecordFailureCallbackRunsOutsideLock(t *testing.T) {
 	}
 }
 
-// A camera removed mid-upload has no failure state. The failure must still
+// A camera removed mid-upload has no failure state reachable by ID. The
+// captured-state design passes a nil in that case; the failure must still
 // be counted and reported instead of panicking and dropping the report.
 func TestRecordFailureCameraRemovedMidUpload(t *testing.T) {
 	cap := &noteCapture{}
 	w := NewUploadWorker(UploadWorkerConfig{NoteError: cap.note})
-	w.recordFailure("gone", errors.New("ssh host key mismatch for upload.aviationwx.org:2222"))
-	w.handleAuthFailure("gone")
+	w.recordFailure("gone", nil, errors.New("ssh host key mismatch for upload.aviationwx.org:2222"))
+	w.handleAuthFailure("gone", nil)
 
 	if i, _ := cap.find("upload.host_key_mismatch"); i < 0 {
 		t.Fatalf("expected report for removed camera, got %v", cap.fingerprints)

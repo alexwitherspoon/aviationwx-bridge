@@ -50,12 +50,12 @@ type OrchestratorConfig struct {
 	Timezone string // IANA timezone, e.g., "America/Los_Angeles"
 
 	// Upload settings
-	MinUploadInterval      time.Duration                     // Default: 1 second
-	AuthBackoffSecs        int                               // Default: 60
-	MaxConcurrentUploads   int                               // Default: 2 (conservative for slow networks)
-	MaxConcurrentCaptures  int                               // Default: 1; global limit on simultaneous capture jobs
-	OnError                func(fingerprint, message string) // Optional: forward upload failure fingerprints to the health reporter
-	OnAttempt              func(cameraID string)             // Optional: each upload attempt, for the bridge-lifetime silence monitor
+	MinUploadInterval     time.Duration                     // Default: 1 second
+	AuthBackoffSecs       int                               // Default: 60
+	MaxConcurrentUploads  int                               // Default: 2 (conservative for slow networks)
+	MaxConcurrentCaptures int                               // Default: 1; global limit on simultaneous capture jobs
+	OnError               func(fingerprint, message string) // Optional: forward upload failure fingerprints to the health reporter
+	OnAttempt             func(cameraID string)             // Optional: each upload attempt, for the bridge-lifetime silence monitor
 
 	// Resource management
 	ResourceLimiter *resource.Limiter // Optional: limits concurrent CPU-intensive work

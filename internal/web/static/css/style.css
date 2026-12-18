@@ -1329,7 +1329,8 @@ select.form-control {
 
 
 /* Login screen (shown until the operator authenticates) */
-#loginScreen {
+#loginScreen,
+#forcePasswordScreen {
     position: fixed;
     inset: 0;
     z-index: 1000;

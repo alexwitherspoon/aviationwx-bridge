@@ -445,3 +445,48 @@ func TestCameraStatus_LastErrorJSONShape(t *testing.T) {
 		t.Fatalf("Message=%v, want connection refused", lastErr["Message"])
 	}
 }
+
+// A bridge that started with zero cameras already ran the orchestrator
+// level Start(); a camera added later must still get a running upload
+// worker, or its images queue forever (no coordinator, no uploads, no
+// probes).
+func TestOrchestrator_HotAddStartsUploadWorker(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "test-orch-hotadd-*")
+	if err != nil {
+		t.Fatalf("Failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	config := DefaultOrchestratorConfig()
+	config.QueueBasePath = tmpDir
+	orch, err := NewOrchestrator(config)
+	if err != nil {
+		t.Fatalf("NewOrchestrator() error = %v", err)
+	}
+	defer orch.Stop()
+
+	if err := orch.Start(); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	if orch.uploadWorker != nil {
+		t.Fatal("upload worker exists before any camera was added")
+	}
+
+	cam := &mockCamera{id: "test-cam", camType: "http"}
+	if err := orch.AddCamera(cam, CameraConfig{ID: "test-cam", RemotePath: "test/path"}, 60, &mockUploader{}, nil); err != nil {
+		t.Fatalf("AddCamera() error = %v", err)
+	}
+
+	// run() creates workChan; poll briefly instead of a fixed sleep.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		orch.uploadWorker.poolMu.Lock()
+		started := orch.uploadWorker.workChan != nil
+		orch.uploadWorker.poolMu.Unlock()
+		if started {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("hot-added upload worker was never started (workChan nil)")
+}

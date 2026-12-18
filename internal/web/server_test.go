@@ -362,6 +362,23 @@ func TestConfigPutWebConsoleWithoutPasswordPreservesPassword(t *testing.T) {
 	}
 }
 
+func TestConfigPutWebConsoleRejectsDefaultPassword(t *testing.T) {
+	server := testServerWithAuth(t, ServerConfig{})
+	user := server.configService.GetWebUsername()
+	pass := server.configService.GetWebPassword()
+
+	// The default password must not be settable, or the forced-change gate would loop.
+	body := `{"web_console":{"enabled":true,"password":"aviationwx"}}`
+	req := httptest.NewRequest(http.MethodPut, "/api/config", bytes.NewBufferString(body))
+	req.SetBasicAuth(user, pass)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	server.GetMux().ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("PUT status = %d body=%s, want 400", w.Code, w.Body.String())
+	}
+}
+
 func TestConfigPutWebConsoleRejectsColonInUsername(t *testing.T) {
 	server := testServerWithAuth(t, ServerConfig{})
 	user := server.configService.GetWebUsername()

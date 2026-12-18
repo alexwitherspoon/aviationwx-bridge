@@ -27,6 +27,22 @@
         </div>
     </div>
 
+    <!-- Forced password change: shown until the operator replaces the default credentials. -->
+    <div id="forcePasswordScreen" style="display:none">
+        <div class="login-card">
+            <h1 class="login-title">Change the console password</h1>
+            <p class="login-subtitle">You are signed in with the default credentials. Set a real password before using the console.</p>
+            <form id="forcePasswordForm" autocomplete="off">
+                <label for="forcePassword">New password</label>
+                <input type="password" id="forcePassword" class="form-control" autocomplete="new-password" spellcheck="false">
+                <label for="forcePasswordConfirm">Confirm password</label>
+                <input type="password" id="forcePasswordConfirm" class="form-control" autocomplete="new-password" spellcheck="false">
+                <div id="forcePasswordError" class="login-error" style="display:none" role="alert"></div>
+                <button type="submit" id="forcePasswordSubmit" class="btn btn-primary btn-block">Set password</button>
+            </form>
+        </div>
+    </div>
+
     <div id="app">
         <!-- Navigation -->
         <nav class="nav">

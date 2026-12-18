@@ -255,6 +255,97 @@ function logout() {
     window.location.reload();
 }
 
+/** Build the web_console PUT payload for a password change. Shared by the settings
+ *  form and the forced first-use change so both stay in lockstep. */
+function buildWebConsolePayload(password) {
+    const wc = { ...((config && config.web_console) || {}) };
+    delete wc.username; // The password form must not rewrite the username.
+    if (!wc.port || wc.port <= 0) {
+        wc.port = DEFAULT_WEB_CONSOLE_PORT;
+    }
+    return { ...wc, enabled: true, password };
+}
+
+function showForcePasswordScreen() {
+    const app = document.getElementById('app');
+    if (app) app.setAttribute('inert', '');
+    const el = document.getElementById('forcePasswordScreen');
+    if (el) el.style.display = 'flex';
+    setSignOutVisible(false);
+    const pw = document.getElementById('forcePassword');
+    if (pw) pw.focus();
+}
+
+function hideForcePasswordScreen() {
+    const app = document.getElementById('app');
+    if (app) app.removeAttribute('inert');
+    const el = document.getElementById('forcePasswordScreen');
+    if (el) el.style.display = 'none';
+}
+
+function showForcePasswordError(message) {
+    const el = document.getElementById('forcePasswordError');
+    if (!el) return;
+    el.textContent = message;
+    el.style.display = 'block';
+}
+
+/** Show the forced password-change screen while the default credentials are in use. */
+function updateForcePasswordGate() {
+    if (status && status.console_password_default) {
+        showForcePasswordScreen();
+    } else {
+        hideForcePasswordScreen();
+    }
+}
+
+async function saveForcedPassword(event) {
+    event.preventDefault();
+    const password = document.getElementById('forcePassword').value;
+    const confirm = document.getElementById('forcePasswordConfirm').value;
+    if (!password || !confirm) {
+        showForcePasswordError('Enter and confirm a new password');
+        return;
+    }
+    if (password !== confirm) {
+        showForcePasswordError('Passwords do not match');
+        return;
+    }
+    if (password === 'aviationwx') {
+        showForcePasswordError('Choose a password other than the default');
+        return;
+    }
+    if (!config) {
+        await loadConfig();
+    }
+    if (!config) {
+        showForcePasswordError('Unable to load settings. Refresh the page and try again.');
+        return;
+    }
+    try {
+        await api('/config', {
+            method: 'PUT',
+            body: JSON.stringify({ web_console: buildWebConsolePayload(password) }),
+        });
+        document.getElementById('forcePassword').value = '';
+        document.getElementById('forcePasswordConfirm').value = '';
+        // The old in-memory credentials no longer authenticate, so sign out and
+        // let the operator back in with the new password.
+        showNotification('Password updated. Sign in with the new password.', 'success');
+        logout();
+        return;
+    } catch (err) {
+        showForcePasswordError('Failed to save: ' + (err.message || err));
+    }
+}
+
+function initForcePasswordForm() {
+    const form = document.getElementById('forcePasswordForm');
+    if (form) {
+        form.addEventListener('submit', saveForcedPassword);
+    }
+}
+
 /** Object URLs for camera preview <img> tags (Authorization cannot be sent on img src). */
 const previewBlobURLs = new Map();
 
@@ -332,6 +423,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     setupNavigation();
     populateTimezones();
     initLoginForm();
+    initForcePasswordForm();
     initSignOut();
     await ensureAuth();
     await refreshStatus();
@@ -434,6 +526,7 @@ async function refreshStatus() {
     try {
         status = await api('/status');
         updateStatusDisplay();
+        updateForcePasswordGate();
         const dot = document.getElementById('statusDot');
         dot.classList.remove('error');
         dot.classList.add('connected');
@@ -2324,20 +2417,9 @@ async function saveWebSettings() {
 
     try {
         // Handler replaces web_console wholesale; merge with GET snapshot so listen port is not cleared.
-        const wc = { ...((config && config.web_console) || {}) };
-        delete wc.username; // The password form must not rewrite the username.
-        if (!wc.port || wc.port <= 0) {
-            wc.port = DEFAULT_WEB_CONSOLE_PORT;
-        }
         await api('/config', {
             method: 'PUT',
-            body: JSON.stringify({
-                web_console: {
-                    ...wc,
-                    enabled: true,
-                    password: password,
-                },
-            }),
+            body: JSON.stringify({ web_console: buildWebConsolePayload(password) }),
         });
         document.getElementById('webPassword').value = '';
         webConsoleDirty = false;

@@ -1447,13 +1447,17 @@ function buildCameraCardDetails(cam) {
     let uploadFailureText = '';
     if (cam.worker_last_upload_failure_class) {
         // Per-camera upload state from the worker: the class steers the
-        // operator, the reason carries the host-specific detail.
+        // operator, the reason carries the host-specific detail. The age
+        // is the timestamped-history framing: the worker keeps
+        // last-failure state on purpose, so a recovered pipeline shows
+        // when the failure was, not that it is happening now.
         const perCamReason = cam.worker_last_upload_failure_reason || '';
         const perCamFailures = status?.orchestrator?.upload_stats?.per_camera_failures?.[cam.id] || 0;
+        const perCamAge = timeAgo(cam.worker_last_upload_failure);
         uploadFailureText = `
             <div class="detail-row error">
-                <span class="label">Upload Failure</span>
-                <span class="value">${escapeHtml(uploadClassLabel(cam.worker_last_upload_failure_class))}</span>
+                <span class="label">Last Upload Failure</span>
+                <span class="value">${escapeHtml(uploadClassLabel(cam.worker_last_upload_failure_class))}${perCamAge ? ' \u00b7 ' + perCamAge : ''}</span>
             </div>
         `;
         if (perCamFailures > 0) {
@@ -1639,6 +1643,28 @@ function updateTimeDisplay() {
     
     // Header time display
     document.getElementById('timeDisplay').textContent = `UTC ${formatTime(now, 'UTC')}`;
+}
+
+// timeAgo renders an elapsed time in the most readable unit ("45s ago",
+// "12m ago", "3h ago", "2d ago"). Empty string for an unparseable value.
+function timeAgo(isoValue) {
+    const then = new Date(isoValue);
+    if (isNaN(then)) {
+        return '';
+    }
+    const seconds = Math.max(0, Math.floor((Date.now() - then) / 1000));
+    if (seconds < 60) {
+        return seconds + 's ago';
+    }
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) {
+        return minutes + 'm ago';
+    }
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) {
+        return hours + 'h ago';
+    }
+    return Math.floor(hours / 24) + 'd ago';
 }
 
 function formatTime(date, timezone) {

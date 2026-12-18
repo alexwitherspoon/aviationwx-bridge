@@ -1432,17 +1432,14 @@ function buildCameraCardDetails(cam) {
         uploadStatusText = '<span class="status-active">🔴 Uploading</span>';
     }
     let uploadAttemptText = '';
-    if (cam.worker_last_upload_attempt) {
-        const attempt = new Date(cam.worker_last_upload_attempt);
-        if (!isNaN(attempt)) {
-            const secondsAgo = Math.max(0, Math.floor((Date.now() - attempt) / 1000));
-            uploadAttemptText = `
-                <div class="detail-row">
-                    <span class="label">Last Upload Attempt</span>
-                    <span class="value">${secondsAgo}s ago</span>
-                </div>
-            `;
-        }
+    const attemptAge = timeAgo(cam.worker_last_upload_attempt);
+    if (attemptAge) {
+        uploadAttemptText = `
+            <div class="detail-row">
+                <span class="label">Last Upload Attempt</span>
+                <span class="value">${attemptAge}</span>
+            </div>
+        `;
     }
     let uploadFailureText = '';
     if (cam.worker_last_upload_failure_class) {

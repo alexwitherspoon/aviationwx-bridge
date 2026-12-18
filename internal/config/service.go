@@ -174,14 +174,18 @@ func (s *Service) UpdateGlobal(fn func(*GlobalSettings) error) error {
 		return err
 	}
 
-	// Save to disk
+	// Save to disk atomically with a best-effort backup.
+	path := filepath.Join(s.baseDir, "global.json")
+	if _, err := os.Stat(path); err == nil {
+		if err := copyFile(path, path+".bak"); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not backup global config: %v\n", err)
+		}
+	}
 	data, err := json.MarshalIndent(updated, "", "  ")
 	if err != nil {
 		return err
 	}
-
-	path := filepath.Join(s.baseDir, "global.json")
-	if err := os.WriteFile(path, data, 0600); err != nil {
+	if err := WriteFileAtomic(path, data); err != nil {
 		return fmt.Errorf("write global config: %w", err)
 	}
 

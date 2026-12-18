@@ -17,6 +17,15 @@ if [ "${1:-}" = "ps" ]; then
     echo "aviationwx-org-bridge"
     exit 0
 fi
+if [ "${1:-}" = "exec" ]; then
+    # A current image prints the success marker; MOCK_NO_MARKER simulates an older
+    # image whose binary starts a server and exits 0 without changing the password.
+    if [ -z "${MOCK_NO_MARKER:-}" ]; then
+        echo "Web console password updated."
+    fi
+    echo "$*" >> "${DOCKER_CALLS}"
+    exit 0
+fi
 echo "$*" >> "${DOCKER_CALLS}"
 exit 0
 EOF
@@ -34,4 +43,13 @@ EOF
     [ "$status" -eq 0 ]
     grep -q "exec aviationwx-org-bridge /usr/local/bin/bridge set-web-password newpass" "$DOCKER_CALLS"
     grep -q "restart aviationwx-org-bridge" "$DOCKER_CALLS"
+}
+
+@test "set-web-password fails loudly when the image does not support it" {
+    export MOCK_NO_MARKER=1
+    run bash "$BATS_TEST_DIRNAME/../aviationwx" set-web-password 'newpass'
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"does not support set-web-password"* ]]
+    # The container must not be restarted over a no-op.
+    ! grep -q "restart aviationwx-org-bridge" "$DOCKER_CALLS"
 }

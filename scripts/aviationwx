@@ -152,9 +152,20 @@ cmd_set_web_password() {
         echo "Error: bridge container is not running" >&2
         exit 1
     fi
-    docker exec "$CONTAINER_NAME" /usr/local/bin/bridge set-web-password "$newpass"
+    local output
+    output=$(docker exec "$CONTAINER_NAME" /usr/local/bin/bridge set-web-password "$newpass") || exit 1
+    # The bridge prints a marker on a real reset. An older image without the subcommand
+    # starts a server and exits 0 without it, so fail loudly instead of reporting success
+    # over a no-op.
+    if ! printf '%s\n' "$output" | grep -q 'Web console password updated.'; then
+        echo "Error: the bridge image does not support set-web-password; update it and retry." >&2
+        exit 1
+    fi
     echo "Restarting the bridge to apply the new password..."
-    docker restart "$CONTAINER_NAME" >/dev/null
+    if ! docker restart "$CONTAINER_NAME" >/dev/null; then
+        echo "Error: could not restart the bridge container" >&2
+        exit 1
+    fi
     echo "Web console password updated."
 }
 

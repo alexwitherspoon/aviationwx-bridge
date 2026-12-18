@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Web console**: The console password is now stored as a bcrypt hash, with a legacy
+  plaintext fallback for installs upgraded from an older version until the password is
+  next changed. A forgotten password can be reset over SSH with
+  `sudo aviationwx set-web-password`.
+- **Security**: Failed console logins are throttled per source IP to bound brute force
+  on low-power devices.
+
 ## [2.14.1] - 2026-12-17
 
 ### Fixed

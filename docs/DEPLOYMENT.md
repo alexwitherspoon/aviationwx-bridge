@@ -202,6 +202,34 @@ Do not mount the Docker socket into the bridge container to enable in-container 
 4. Set your timezone
 5. Add cameras with their SFTP credentials
 
+### Forgot the console password
+
+The console password is stored as a bcrypt hash on the device. If you forget it, reset
+it over SSH. On a supervised install the bridge runs in Docker, and the CLI runs the
+reset inside the container and restarts it:
+
+```bash
+ssh <your-device-ip>
+sudo aviationwx set-web-password 'a new password'
+```
+
+The login screen's "Sign in" card shows the same command as a hint. The reset requires a
+bridge image that supports `set-web-password` (it runs inside the container); if the
+image is older, update the bridge first, otherwise the command reports an error instead
+of silently succeeding. Fresh installs and password changes store only a bcrypt hash in
+the live config; an install upgraded from an older version keeps its previous value in
+the config until the password is next changed, and the reset keeps a backup copy
+(`global.json.bak`) that can retain that previous value. The password also appears on
+the command line and in the login shell's history for the moment you run the reset. The
+bridge container must be running for the reset; if it is down, bring it up first with
+`sudo aviationwx recovery` or by restarting the supervised service.
+
+Hashed console auth costs CPU per attempt, so failed console logins are throttled per
+source IP (a short lockout after repeated failures) to keep brute force slow and bounded
+on low-power devices. The budget is per source IP, so every operator behind one shared
+egress IP (for example a corporate VPN or NAT) shares a single failed-login budget and
+collectively lock each other out for a minute.
+
 ### Get SFTP Credentials
 
 Contact [contact@aviationwx.org](mailto:contact@aviationwx.org) to obtain upload credentials for your cameras.

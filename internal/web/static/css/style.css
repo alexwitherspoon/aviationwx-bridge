@@ -1360,3 +1360,12 @@ select.form-control {
     text-decoration: none;
 }
 .nav-signout:hover { color: var(--color-text); }
+
+.login-forgot {
+    margin: 1rem 0 0;
+    font-size: 0.85em;
+    color: var(--color-text-muted);
+}
+.login-forgot code {
+    overflow-wrap: anywhere;
+}

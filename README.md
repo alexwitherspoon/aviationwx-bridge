@@ -44,6 +44,10 @@ curl -fsSL https://raw.githubusercontent.com/alexwitherspoon/aviationwx-bridge/m
 **After installation:**
 - Web console: `http://<your-device-ip>:1229`
 - Default username/password: `admin` / `aviationwx` (change this immediately!)
+- Forgot the console password? SSH into the device and run
+  `sudo aviationwx set-web-password 'a new password'` to reset it. The command writes the
+  new password as a hash and restarts the bridge container. It requires a bridge image
+  that supports the command; if the image is older, update the bridge first.
 - Updates are checked on boot and once per day (systemd timer)
 - New GitHub releases apply automatically when the supervisor finds a newer version (see [Updates](#updates))
 

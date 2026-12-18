@@ -2,17 +2,18 @@ package web
 
 import (
 	"context"
-	"crypto/subtle"
 	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/camera"
@@ -22,6 +23,7 @@ import (
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/paths"
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/station"
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/upload"
+	"golang.org/x/crypto/bcrypt"
 )
 
 //go:embed static/*
@@ -89,8 +91,9 @@ func redactAPIKeyInConfigMap(out map[string]interface{}) {
 	out["api"] = api
 }
 
-// redactWebConsoleInConfigMap removes web_console.password from a GET /api/config map and
-// adds password_set, so the stored console password is not returned to the client.
+// redactWebConsoleInConfigMap removes the web_console password fields (password and
+// password_hash) from a GET /api/config map and adds password_set, so the stored console
+// password is not returned to the client.
 func redactWebConsoleInConfigMap(out map[string]interface{}) {
 	raw, ok := out["web_console"]
 	if !ok || raw == nil {
@@ -101,8 +104,10 @@ func redactWebConsoleInConfigMap(out map[string]interface{}) {
 		return
 	}
 	pw, _ := wc["password"].(string)
+	hash, _ := wc["password_hash"].(string)
 	delete(wc, "password")
-	wc["password_set"] = strings.TrimSpace(pw) != ""
+	delete(wc, "password_hash")
+	wc["password_set"] = strings.TrimSpace(hash) != "" || strings.TrimSpace(pw) != ""
 	// The deprecated basic_auth block also carries a password; redact it too.
 	if ba, ok := wc["basic_auth"].(map[string]interface{}); ok {
 		delete(ba, "password")
@@ -142,6 +147,11 @@ type Server struct {
 	mux           *http.ServeMux
 	server        *http.Server
 	log           *logger.Logger
+
+	// Failed console auth attempts keyed by remote IP, to slow brute force that would
+	// otherwise spend a bcrypt compare on every try.
+	authLock     sync.Mutex
+	authFailures map[string]*authFailure
 
 	// Callbacks to bridge services
 	getStatus                 func() interface{}
@@ -183,6 +193,7 @@ func NewServer(cfg ServerConfig) *Server {
 		configService:             cfg.ConfigService,
 		mux:                       http.NewServeMux(),
 		log:                       logger.Default(),
+		authFailures:              make(map[string]*authFailure),
 		getStatus:                 cfg.GetStatus,
 		getReadiness:              cfg.GetReadiness,
 		testCamera:                cfg.TestCamera,
@@ -255,18 +266,14 @@ func (s *Server) GetMux() *http.ServeMux {
 }
 
 // credentialsValid reports whether the request carries the console username and password.
-// Both expected values come from a single config snapshot so a check never combines a
-// username and password from different revisions.
+// The Service verifies the username and password from one config snapshot, checking the
+// password against its stored hash.
 func (s *Server) credentialsValid(r *http.Request) bool {
 	username, password, ok := r.BasicAuth()
 	if !ok {
 		return false
 	}
-	expectedUsername, expectedPassword := s.configService.GetWebCredentials()
-	// Use constant-time comparison to prevent timing attacks on the password.
-	userOK := subtle.ConstantTimeCompare([]byte(username), []byte(expectedUsername)) == 1
-	passOK := subtle.ConstantTimeCompare([]byte(password), []byte(expectedPassword)) == 1
-	return userOK && passOK
+	return s.configService.VerifyWebCredentials(username, password)
 }
 
 // sanitizeLogValue removes control characters from a caller-supplied value so it
@@ -280,11 +287,105 @@ func sanitizeLogValue(v string) string {
 	}, v)
 }
 
+// authFailure tracks failed console logins for one remote IP inside a window.
+type authFailure struct {
+	count       int
+	windowStart time.Time
+}
+
+const (
+	authMaxFailures = 8
+	authWindow      = time.Minute
+)
+
+// authThrottled reports whether the remote IP has exhausted its failed-login budget.
+func (s *Server) authThrottled(ip string) bool {
+	s.authLock.Lock()
+	defer s.authLock.Unlock()
+	f, ok := s.authFailures[ip]
+	if !ok {
+		return false
+	}
+	if time.Since(f.windowStart) > authWindow {
+		delete(s.authFailures, ip)
+		return false
+	}
+	return f.count >= authMaxFailures
+}
+
+func (s *Server) recordAuthFailure(ip string) {
+	s.authLock.Lock()
+	defer s.authLock.Unlock()
+	if f, ok := s.authFailures[ip]; ok && time.Since(f.windowStart) <= authWindow {
+		f.count++
+		return
+	}
+	if len(s.authFailures) >= 1024 {
+		s.sweepAuthFailuresLocked()
+	}
+	s.authFailures[ip] = &authFailure{count: 1, windowStart: time.Now()}
+}
+
+// sweepAuthFailuresLocked removes expired throttle entries (caller holds authLock).
+func (s *Server) sweepAuthFailuresLocked() {
+	for k, f := range s.authFailures {
+		if time.Since(f.windowStart) > authWindow {
+			delete(s.authFailures, k)
+		}
+	}
+}
+
+func (s *Server) clearAuthFailures(ip string) {
+	s.authLock.Lock()
+	defer s.authLock.Unlock()
+	delete(s.authFailures, ip)
+}
+
+func remoteIP(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	return host
+}
+
+// checkAuth verifies the console auth for a request and enforces the failed-login
+// throttle. It returns authed (valid credentials) and throttled (the IP is locked
+// out). Only requests that sent an Authorization header count toward the budget, so
+// a browser loading the login page does not consume it.
+func (s *Server) checkAuth(r *http.Request) (authed, throttled bool) {
+	ip := remoteIP(r.RemoteAddr)
+	if s.authThrottled(ip) {
+		return false, true
+	}
+	if r.Header.Get("Authorization") == "" {
+		return false, false
+	}
+	if s.credentialsValid(r) {
+		s.clearAuthFailures(ip)
+		return true, false
+	}
+	username, _, _ := r.BasicAuth()
+	s.log.Warn("web console auth failed", "username", sanitizeLogValue(username), "remote", ip)
+	s.recordAuthFailure(ip)
+	return false, false
+}
+
+// writeAuthThrottled responds 429 with a Retry-After, so clients wait out the window
+// instead of looping.
+func writeAuthThrottled(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "60")
+	http.Error(w, "Too many failed login attempts", http.StatusTooManyRequests)
+}
+
 func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !s.credentialsValid(r) {
-			username, _, _ := r.BasicAuth()
-			s.log.Warn("web console auth failed", "username", sanitizeLogValue(username), "remote", r.RemoteAddr)
+		authed, throttled := s.checkAuth(r)
+		if throttled {
+			writeAuthThrottled(w)
+			return
+		}
+		if !authed {
 			// Do not set WWW-Authenticate. The console SPA sends Authorization
 			// via fetch and prompts for the password in JS. A Basic challenge
 			// makes browsers show a second username/password dialog when
@@ -306,8 +407,13 @@ func (s *Server) staticMiddleware(fileServer http.Handler) http.HandlerFunc {
 			return
 		}
 
-		// All other static files require auth
-		if !s.credentialsValid(r) {
+		// All other static files require auth, under the same throttle.
+		authed, throttled := s.checkAuth(r)
+		if throttled {
+			writeAuthThrottled(w)
+			return
+		}
+		if !authed {
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
 		}
@@ -418,15 +524,29 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 				g.Timezone = updates.Timezone
 			}
 			if updates.WebConsole != nil {
+				newPassword := updates.WebConsole.Password
+				// The server owns password_hash; ignore anything the client sends and
+				// only preserve the current hash or hash a genuinely new password below.
+				updates.WebConsole.PasswordHash = ""
 				// The GET snapshot redacts the password, so a PUT that omits it
 				// must keep the current value rather than reset to the default.
 				if g.WebConsole != nil {
-					if updates.WebConsole.Password == "" {
+					if newPassword == "" {
+						updates.WebConsole.PasswordHash = g.WebConsole.PasswordHash
 						updates.WebConsole.Password = g.WebConsole.Password
 					}
 					if updates.WebConsole.Username == "" {
 						updates.WebConsole.Username = g.WebConsole.Username
 					}
+				}
+				if newPassword != "" {
+					// A genuinely new plaintext password: hash it and drop the legacy value.
+					h, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
+					if err != nil {
+						return err
+					}
+					updates.WebConsole.PasswordHash = string(h)
+					updates.WebConsole.Password = ""
 				}
 				g.WebConsole = updates.WebConsole
 			}

@@ -516,6 +516,10 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "web_console.username cannot contain ':'", http.StatusBadRequest)
 				return
 			}
+			if updates.WebConsole.Password == "aviationwx" {
+				http.Error(w, "web_console.password must differ from the default", http.StatusBadRequest)
+				return
+			}
 		}
 
 		err = s.configService.UpdateGlobal(func(g *config.GlobalSettings) error {

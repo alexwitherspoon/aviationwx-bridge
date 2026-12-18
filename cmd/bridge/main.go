@@ -1336,6 +1336,7 @@ func (b *Bridge) buildStatus() interface{} {
 	stations := b.configService.ListStations()
 	status["total_stations"] = len(stations)
 	status["first_run"] = len(cameras) == 0 && len(stations) == 0
+	status["console_password_default"] = b.configService.PasswordIsDefault()
 
 	if tag := readHostDataLabel("configured-image-tag.txt"); tag != "" {
 		status["configured_image_tag"] = tag

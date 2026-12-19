@@ -584,7 +584,11 @@ func applyGillSourceStatus(s *StationStatus, lanOK bool, msg string) {
 		return
 	}
 	s.Degraded = true
-	if msg != "" {
+	// A drop must not clobber a pending frame error. The back-online pass
+	// clears only "gill: " errors, so a clobbered frame error would vanish
+	// on reconnect and the station would look healthy again even though
+	// the next frame is rejected the same way.
+	if msg != "" && (s.LastPollError == "" || strings.HasPrefix(s.LastPollError, "gill: ")) {
 		s.LastPollError = "gill: " + msg
 	}
 }

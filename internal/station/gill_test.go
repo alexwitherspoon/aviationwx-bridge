@@ -407,3 +407,53 @@ func TestGillWireRawIsObject(t *testing.T) {
 		t.Fatalf("wire raw.body = %v, want the verbatim frame body", raw["body"])
 	}
 }
+
+func TestApplyGillSourceStatusDisconnectKeepsFrameError(t *testing.T) {
+	// A station streams with a broken clock: the frame error is recorded,
+	// then the connection drops. The connectivity event must not clobber
+	// the frame error: the back-online pass clears only "gill: " errors,
+	// so a clobbered frame error would make the station look healthy again
+	// even though the next frame is rejected the same way.
+	s := &StationStatus{
+		LANOK:         true,
+		Degraded:      true,
+		LastPollError: errGillClockStale.Error(),
+	}
+	applyGillSourceStatus(s, false, "stream connection lost")
+	if s.LANOK {
+		t.Fatal("LANOK = true after a drop")
+	}
+	if !s.Degraded {
+		t.Fatal("Degraded = false after a drop")
+	}
+	if s.LastPollError != errGillClockStale.Error() {
+		t.Fatalf("LastPollError = %q, want the pending frame error to survive the drop", s.LastPollError)
+	}
+
+	// Back online: the reconnect did not fix the clock, so the frame error
+	// and the degradation stay until a good delivery arrives.
+	applyGillSourceStatus(s, true, "")
+	if !s.LANOK {
+		t.Fatal("LANOK = false after recovery")
+	}
+	if s.LastPollError != errGillClockStale.Error() {
+		t.Fatalf("LastPollError = %q after recovery, want the frame error to stay", s.LastPollError)
+	}
+	if !s.Degraded {
+		t.Fatal("Degraded cleared by a reconnect that delivered no good frame")
+	}
+}
+
+func TestApplyGillSourceStatusDisconnectReplacesConnectivityError(t *testing.T) {
+	// Connectivity errors replace each other: the newer dial failure is the
+	// current one.
+	s := &StationStatus{
+		LANOK:         false,
+		Degraded:      true,
+		LastPollError: "gill: dial tcp 192.168.1.80:8023: connect: connection refused",
+	}
+	applyGillSourceStatus(s, false, "stream connection lost")
+	if s.LastPollError != "gill: stream connection lost" {
+		t.Fatalf("LastPollError = %q, want the newer connectivity error", s.LastPollError)
+	}
+}

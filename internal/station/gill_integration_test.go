@@ -383,3 +383,29 @@ func TestGillTestGillASCII_DialFails(t *testing.T) {
 		t.Errorf("error = %q, want it to mention %q", err.Error(), want)
 	}
 }
+
+// TestGillASCIIEmptyIDUsesPreview covers the console Test path for a station
+// that has not been saved yet: the form sends no ID, and validation must not
+// reject the request before the dial. The capture goes under "preview", the
+// same way TestTempestListen handles it.
+func TestGillASCIIEmptyIDUsesPreview(t *testing.T) {
+	body := "Q,180,000.06,133,000.21," + time.Now().UTC().Format("2006-01-02T15:04:05") + ",+05.0,0000"
+	serve := func(t *testing.T, conn net.Conn) {
+		defer conn.Close()
+		writeGillFrame(t, conn, body)
+		time.Sleep(500 * time.Millisecond)
+	}
+	addr := startGillStreamServer(t, serve)
+
+	st, mgr, _ := gillTestStation(t, addr)
+	defer mgr.Stop()
+	st.ID = "" // the console form sends no ID for an unsaved station
+
+	obs, err := mgr.TestGillASCII(t.Context(), st)
+	if err != nil {
+		t.Fatalf("Test: %v (unsaved stations must reach the dial)", err)
+	}
+	if obs.SourceID != "preview" {
+		t.Fatalf("source_id = %q, want preview", obs.SourceID)
+	}
+}

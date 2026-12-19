@@ -702,6 +702,9 @@ func (m *Manager) TestGillASCII(ctx context.Context, st config.Station) (*Observ
 	if st.Type != config.StationTypeGillASCII {
 		return nil, fmt.Errorf("station type is not gill_ascii")
 	}
+	if strings.TrimSpace(st.ID) == "" {
+		st.ID = "preview"
+	}
 	if err := config.ValidateStation(st); err != nil {
 		return nil, err
 	}

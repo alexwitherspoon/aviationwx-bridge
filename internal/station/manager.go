@@ -63,6 +63,8 @@ type Manager struct {
 	syncMu       sync.Mutex // serializes whole SyncFromConfig passes
 	mqttSources  map[string]*MQTTSource
 	mqttLastEmit map[string]time.Time // guarded by mu; paces MQTT at ≤1 Hz per station
+	gillSources  map[string]*GillSource
+	gillLastEmit map[string]time.Time // guarded by mu; paces Gill at ≤1 Hz per station
 
 	// recentPayloads is an in-memory newest-first log for console (no disk).
 	recentMu       sync.Mutex
@@ -127,6 +129,8 @@ func NewManager(cfg ManagerConfig) *Manager {
 		lanFailLogAt:    make(map[string]time.Time),
 		mqttSources:     make(map[string]*MQTTSource),
 		mqttLastEmit:    make(map[string]time.Time),
+		gillSources:     make(map[string]*GillSource),
+		gillLastEmit:    make(map[string]time.Time),
 		catchupStop:     make(chan struct{}),
 		catchupDone:     make(chan struct{}),
 	}
@@ -222,6 +226,10 @@ func (m *Manager) SyncFromConfig() {
 	// prune and Stop. Stop drains the worker, so no in-flight delivery can
 	// requeue after the prune.
 	m.syncMQTTSources(wanted)
+
+	// Same ordering for Gill: Stop drains the delivery worker, so a removed
+	// station cannot requeue an observation for the ring after the prune.
+	m.syncGillSources(wanted)
 
 	// Hub syncs run before the postMu section: a rebuild stops the old hub,
 	// and its in-flight post holds postMu for up to the post timeout. Running
@@ -555,6 +563,11 @@ func (m *Manager) Stop() {
 		mqtt = append(mqtt, src)
 		delete(m.mqttSources, id)
 	}
+	gill := make([]*GillSource, 0, len(m.gillSources))
+	for id, src := range m.gillSources {
+		gill = append(gill, src)
+		delete(m.gillSources, id)
+	}
 	m.mu.Unlock()
 	m.syncMu.Unlock()
 	for _, w := range toStop {
@@ -567,6 +580,9 @@ func (m *Manager) Stop() {
 		tempestHub.stop()
 	}
 	for _, src := range mqtt {
+		src.Stop()
+	}
+	for _, src := range gill {
 		src.Stop()
 	}
 	<-m.catchupDone

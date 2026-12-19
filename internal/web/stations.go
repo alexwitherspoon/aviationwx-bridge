@@ -44,7 +44,7 @@ func (s *Server) addStation(w http.ResponseWriter, r *http.Request) {
 		st.Type = config.StationTypeDavisWeatherLinkLive
 	}
 	switch st.Type {
-	case config.StationTypeDavisWeatherLinkLive, config.StationTypeHTTPInterceptor, config.StationTypeEcowittGateway, config.StationTypeTempestUDP, config.StationTypeWeatherLinkIP, config.StationTypeMQTT:
+	case config.StationTypeDavisWeatherLinkLive, config.StationTypeHTTPInterceptor, config.StationTypeEcowittGateway, config.StationTypeTempestUDP, config.StationTypeWeatherLinkIP, config.StationTypeMQTT, config.StationTypeGillASCII:
 		// ok
 	default:
 		http.Error(w, fmt.Sprintf("unsupported station type %q", st.Type), http.StatusBadRequest)
@@ -287,6 +287,8 @@ func stationToMap(st config.Station) map[string]interface{} {
 		m["username"] = st.Username
 		// password is never returned; only a set-flag so the UI can show state.
 		m["password_set"] = st.Password != ""
+	case config.StationTypeGillASCII:
+		m["host"] = st.Host
 	default:
 		m["host"] = st.Host
 		m["poll_interval_seconds"] = st.PollIntervalSeconds

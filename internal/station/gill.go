@@ -472,6 +472,13 @@ func (s *GillSource) runConnLoop() {
 		_ = conn.Close()
 		s.reportStatus(false, "stream connection lost")
 		backoff = gillReconnectStart
+		// A closed session gets the same wait as a failed dial. Without it a
+		// peer that accepts and immediately closes (a restarting
+		// serial-to-TCP bridge, a port serving something else) is dialed in
+		// a tight loop, and every pass re-degrades the station status.
+		if !s.sleepBackoff(backoff) {
+			return
+		}
 	}
 }
 

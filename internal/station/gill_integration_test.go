@@ -555,3 +555,32 @@ func TestGillSourceDeliveryBoundToSource(t *testing.T) {
 	srcB.handle(context.Background(), []byte(freshGillBody()), time.Now())
 	waitGillPosts(t, poster, before+1)
 }
+
+// TestGillSourcePacesRedialsAfterDrop pins that a peer which accepts and
+// immediately closes the stream (a restarting serial-to-TCP bridge, or a
+// port serving something else) is not dialed in a tight loop: after a
+// closed session the source waits out the reconnect start delay before
+// dialing again.
+func TestGillSourcePacesRedialsAfterDrop(t *testing.T) {
+	var dials atomic.Int64
+	serve := func(t *testing.T, conn net.Conn) {
+		dials.Add(1)
+		_ = conn.Close()
+	}
+	addr := startGillStreamServer(t, serve)
+	_, mgr, _ := gillTestStation(t, addr)
+	defer mgr.Stop()
+	mgr.SyncFromConfig()
+
+	// Five seconds of accept-then-close. With the 2 s redial delay the
+	// source dials about three times (t=0, 2, 4); a tight loop would dial
+	// dozens on localhost.
+	time.Sleep(5 * time.Second)
+	n := dials.Load()
+	if n > 3 {
+		t.Fatalf("%d dials in 5 s of accept-then-close; the redial delay is not bounding the loop", n)
+	}
+	if n < 2 {
+		t.Fatalf("%d dials in 5 s; expected at least the initial dial and one redial", n)
+	}
+}

@@ -1,6 +1,8 @@
 package station
 
 import (
+	"context"
+	"errors"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -407,5 +409,62 @@ func TestGillASCIIEmptyIDUsesPreview(t *testing.T) {
 	}
 	if obs.SourceID != "preview" {
 		t.Fatalf("source_id = %q, want preview", obs.SourceID)
+	}
+}
+
+// TestGillTestLateFrameIsTimeout pins the capture window semantics: a frame
+// that arrives after the window expired is a timeout, not a success. The
+// stream is healthy and the frame valid; it is simply late.
+func TestGillTestLateFrameIsTimeout(t *testing.T) {
+	old := gillTestCaptureTimeout
+	gillTestCaptureTimeout = 250 * time.Millisecond
+	t.Cleanup(func() { gillTestCaptureTimeout = old })
+
+	serve := func(t *testing.T, conn net.Conn) {
+		time.Sleep(450 * time.Millisecond)
+		writeGillFrame(t, conn, freshGillBody())
+		time.Sleep(500 * time.Millisecond)
+	}
+	addr := startGillStreamServer(t, serve)
+	st, mgr, _ := gillTestStation(t, addr)
+	defer mgr.Stop()
+
+	start := time.Now()
+	obs, err := mgr.TestGillASCII(t.Context(), st)
+	elapsed := time.Since(start)
+	if obs != nil || err == nil {
+		t.Fatalf("late frame: obs = %+v, err = %v, want a timeout (the window closed first)", obs, err)
+	}
+	if elapsed >= 800*time.Millisecond {
+		t.Fatalf("returned after %s, want to lose to the 250 ms window, not to the late frame", elapsed)
+	}
+}
+
+// TestGillTestCancelledContextBeatsLateFrame pins that the caller's deadline
+// is not clobbered by the per-pass read deadline: a cancelled context wins
+// over a frame that arrives while the read is in flight.
+func TestGillTestCancelledContextBeatsLateFrame(t *testing.T) {
+	serve := func(t *testing.T, conn net.Conn) {
+		time.Sleep(300 * time.Millisecond)
+		writeGillFrame(t, conn, freshGillBody())
+		time.Sleep(300 * time.Millisecond)
+	}
+	addr := startGillStreamServer(t, serve)
+	st, mgr, _ := gillTestStation(t, addr)
+	defer mgr.Stop()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	obs, err := mgr.TestGillASCII(ctx, st)
+	elapsed := time.Since(start)
+	if obs != nil || err == nil {
+		t.Fatalf("cancelled test: obs = %+v, err = %v, want the context error", obs, err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed >= 600*time.Millisecond {
+		t.Fatalf("returned after %s, want the 100 ms deadline, not the 300 ms frame", elapsed)
 	}
 }

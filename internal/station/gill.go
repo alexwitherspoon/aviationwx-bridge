@@ -255,8 +255,8 @@ const (
 
 // gillTestCaptureTimeout bounds how long the console Test waits for the first
 // checksum-verified frame. The instrument emits at 1 Hz, so the window covers
-// several frame opportunities.
-const gillTestCaptureTimeout = 5 * time.Second
+// several frame opportunities. A var so tests can shrink the window.
+var gillTestCaptureTimeout = 5 * time.Second
 
 // gillTestReadWindow is the per-attempt read deadline while the console Test
 // waits for a frame: one frame period, so a silent stream still reaches the
@@ -714,9 +714,6 @@ func (m *Manager) TestGillASCII(ctx context.Context, st config.Station) (*Observ
 		return nil, fmt.Errorf("gill connect: %w", err)
 	}
 	defer func() { _ = conn.Close() }()
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
-	}
 
 	reader := &gillFrameReader{}
 	buf := make([]byte, 4096)
@@ -725,8 +722,26 @@ func (m *Manager) TestGillASCII(ctx context.Context, st config.Station) (*Observ
 	// rate) must still lose to the capture window instead of spinning until
 	// the peer closes the connection.
 	captureAt := time.Now().Add(gillTestCaptureTimeout)
+	ctxDeadline, hasCtxDeadline := ctx.Deadline()
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(gillTestReadWindow))
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		now := time.Now()
+		if now.After(captureAt) {
+			return nil, fmt.Errorf("no valid frame received within %s (is the station streaming?)", gillTestCaptureTimeout)
+		}
+		// The per-pass read deadline is the earliest of the read window,
+		// the capture window, and the caller's deadline. A flat now+1s
+		// would clobber the caller's deadline on every pass.
+		deadline := now.Add(gillTestReadWindow)
+		if captureAt.Before(deadline) {
+			deadline = captureAt
+		}
+		if hasCtxDeadline && ctxDeadline.Before(deadline) {
+			deadline = ctxDeadline
+		}
+		_ = conn.SetReadDeadline(deadline)
 		n, rerr := conn.Read(buf)
 		if n > 0 {
 			for _, body := range reader.feed(buf[:n]) {
@@ -738,14 +753,18 @@ func (m *Manager) TestGillASCII(ctx context.Context, st config.Station) (*Observ
 					// clean frame.
 					return nil, berr
 				}
+				// A read in flight when the window (or the caller) expired
+				// still hands back its frame. A valid frame that late is
+				// outside the capture the operator asked for, so it is a
+				// timeout (or cancellation), not a success.
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				if time.Now().After(captureAt) {
+					return nil, fmt.Errorf("no valid frame received within %s (is the station streaming?)", gillTestCaptureTimeout)
+				}
 				return obs, nil
 			}
-		}
-		if time.Now().After(captureAt) {
-			return nil, fmt.Errorf("no valid frame received within %s (is the station streaming?)", gillTestCaptureTimeout)
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
 		}
 		if rerr != nil {
 			var netErr net.Error

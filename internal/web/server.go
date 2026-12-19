@@ -517,8 +517,15 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			// Trim the password so a variant like " aviationwx " cannot slip past the
-			// default check and reopen the forced-change gate under a new value.
-			updates.WebConsole.Password = strings.TrimSpace(updates.WebConsole.Password)
+			// default check and reopen the forced-change gate under a new value. A
+			// whitespace-only value is not a password: reject it rather than read it
+			// as an omitted password and silently retain the old credential.
+			rawPassword := updates.WebConsole.Password
+			updates.WebConsole.Password = strings.TrimSpace(rawPassword)
+			if rawPassword != "" && updates.WebConsole.Password == "" {
+				http.Error(w, "web_console.password cannot be only whitespace", http.StatusBadRequest)
+				return
+			}
 			if updates.WebConsole.Password == "aviationwx" {
 				http.Error(w, "web_console.password must differ from the default", http.StatusBadRequest)
 				return

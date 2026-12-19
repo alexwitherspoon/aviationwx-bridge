@@ -367,15 +367,21 @@ func TestConfigPutWebConsoleRejectsDefaultPassword(t *testing.T) {
 	user := server.configService.GetWebUsername()
 	pass := server.configService.GetWebPassword()
 
-	// The default password must not be settable, or the forced-change gate would loop.
-	body := `{"web_console":{"enabled":true,"password":"aviationwx"}}`
-	req := httptest.NewRequest(http.MethodPut, "/api/config", bytes.NewBufferString(body))
-	req.SetBasicAuth(user, pass)
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	server.GetMux().ServeHTTP(w, req)
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("PUT status = %d body=%s, want 400", w.Code, w.Body.String())
+	for _, tc := range []struct{ name, body string }{
+		{"exact default", `{"web_console":{"enabled":true,"password":"aviationwx"}}`},
+		{"default with whitespace", `{"web_console":{"enabled":true,"password":" aviationwx "}}`},
+		{"whitespace only", `{"web_console":{"enabled":true,"password":"   "}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPut, "/api/config", bytes.NewBufferString(tc.body))
+			req.SetBasicAuth(user, pass)
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			server.GetMux().ServeHTTP(w, req)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("PUT status = %d body=%s, want 400", w.Code, w.Body.String())
+			}
+		})
 	}
 }
 

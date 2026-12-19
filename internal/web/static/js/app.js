@@ -242,6 +242,9 @@ async function fetchWithAuth(url, options = {}) {
     });
     if (response.status === 401) {
         clearWebAuth();
+        // The forced-password gate must not stay up over the login form on a
+        // session expiry; app inert is restored by showLoginScreen below.
+        hideForcePasswordScreen();
         showLoginScreen();
         showLoginError('Your session expired. Sign in again.');
     }
@@ -270,10 +273,15 @@ function showForcePasswordScreen() {
     const app = document.getElementById('app');
     if (app) app.setAttribute('inert', '');
     const el = document.getElementById('forcePasswordScreen');
+    const wasHidden = !el || el.style.display !== 'flex';
     if (el) el.style.display = 'flex';
     setSignOutVisible(false);
-    const pw = document.getElementById('forcePassword');
-    if (pw) pw.focus();
+    // Focus only on the transition from hidden, so repeated status refreshes
+    // while the gate is open do not steal focus from the operator.
+    if (wasHidden) {
+        const pw = document.getElementById('forcePassword');
+        if (pw) pw.focus();
+    }
 }
 
 function hideForcePasswordScreen() {
@@ -290,9 +298,12 @@ function showForcePasswordError(message) {
     el.style.display = 'block';
 }
 
-/** Show the forced password-change screen while the default credentials are in use. */
+/** Show the forced password-change screen while the default credentials are in use.
+ *  Until a status check confirms the password is not the default, keep the console
+ *  gated: a status timeout right after login must not leave the console usable with
+ *  the shipped credential. */
 function updateForcePasswordGate() {
-    if (status && status.console_password_default) {
+    if (!status || status.console_password_default) {
         showForcePasswordScreen();
     } else {
         hideForcePasswordScreen();
@@ -301,8 +312,10 @@ function updateForcePasswordGate() {
 
 async function saveForcedPassword(event) {
     event.preventDefault();
-    const password = document.getElementById('forcePassword').value;
-    const confirm = document.getElementById('forcePasswordConfirm').value;
+    // Trim so the value stored is the value the operator signs in with; the server
+    // rejects a default with surrounding whitespace as the default, not a new one.
+    const password = document.getElementById('forcePassword').value.trim();
+    const confirm = document.getElementById('forcePasswordConfirm').value.trim();
     if (!password || !confirm) {
         showForcePasswordError('Enter and confirm a new password');
         return;
@@ -540,6 +553,9 @@ async function refreshStatus() {
         dot.classList.remove('connected');
         dot.classList.add('error');
         document.getElementById('statusText').textContent = 'Disconnected';
+        // Without a status we cannot confirm the password is not the default, so
+        // keep the console gated until a later refresh resolves it.
+        updateForcePasswordGate();
         return false;
     }
 }
@@ -2401,7 +2417,9 @@ async function testUpload() {
 
 // Settings
 async function saveWebSettings() {
-    const password = document.getElementById('webPassword').value;
+    // Trim so the stored value is the one the operator signs in with, matching the
+    // forced first-use change and the server's rejection of a whitespace-only value.
+    const password = document.getElementById('webPassword').value.trim();
     if (!password) {
         alert('Please enter a password');
         return;

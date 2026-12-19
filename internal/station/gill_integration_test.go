@@ -104,18 +104,15 @@ func waitGillPosts(t *testing.T, poster *fakePoster, want int) {
 }
 
 func TestGillSourcePostsObservation(t *testing.T) {
-	// A first-connection flag keeps the reconnect silent: the test wants
-	// exactly the two frames it wrote, not a second burst on the redial.
-	var first atomic.Bool
 	serve := func(t *testing.T, conn net.Conn) {
 		defer conn.Close()
-		if !first.CompareAndSwap(false, true) {
-			time.Sleep(3 * time.Second)
-			return
-		}
 		writeGillFrame(t, conn, freshGillBody())
 		time.Sleep(1500 * time.Millisecond)
 		writeGillFrame(t, conn, freshGillBody())
+		// Hold the connection until the manager closes it. Closing it
+		// earlier would let the EOF's "connection lost" status race the
+		// LANOK assertion below.
+		_, _ = conn.Read(make([]byte, 1))
 	}
 	addr := startGillStreamServer(t, serve)
 

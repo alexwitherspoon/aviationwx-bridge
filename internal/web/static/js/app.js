@@ -308,17 +308,15 @@ function showForcePasswordError(message) {
  *  the shipped credential. Never touches the gate while the login form is up. */
 function updateForcePasswordGate() {
     const login = document.getElementById('loginScreen');
-    if (login && login.style.display === 'flex') {
-        // The login overlay is active (e.g. after a 401). Leave the gate and app
-        // inert alone here: the login overlay already keeps the app inert, and
-        // stacking the gate over it would cover the sign-in form.
-        return;
-    }
-    if (!status || status.console_password_default) {
+    const loginVisible = login && login.style.display === 'flex';
+    const decision = window.gateDecision({ loginVisible, status });
+    if (decision === 'show') {
         showForcePasswordScreen();
-    } else {
+    } else if (decision === 'hide') {
         hideForcePasswordScreen();
     }
+    // 'none' leaves the gate and app inert alone: the login overlay already keeps
+    // the app inert, and stacking the gate over it would cover the sign-in form.
 }
 
 async function saveForcedPassword(event) {

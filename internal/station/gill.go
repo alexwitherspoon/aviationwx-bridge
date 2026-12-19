@@ -230,7 +230,13 @@ func buildGillObservation(cfg config.Station, body []byte, now time.Time) (*Obse
 		ObservedAt: ts,
 		ProviderMeta: map[string]interface{}{
 			"api": gillAPIMeta,
-			"raw": string(body),
+			// The core requires provider_meta.raw to be a non-empty object
+			// (weather-store.php rejects a string with 400, and a 400 is
+			// not queued for retry), so the verbatim body rides in an
+			// object. The core-side adapter reads raw.body.
+			"raw": map[string]interface{}{
+				"body": string(body),
+			},
 		},
 	}, nil
 }

@@ -287,8 +287,10 @@ func TestGillTestGillASCII_OK(t *testing.T) {
 	if obs.Provider != ProviderGillASCII {
 		t.Errorf("provider = %s", obs.Provider)
 	}
-	if obs.ProviderMeta["raw"] != body {
-		t.Errorf("raw = %v", obs.ProviderMeta["raw"])
+	if rawObj, ok := obs.ProviderMeta["raw"].(map[string]interface{}); !ok {
+		t.Fatalf("raw = %T, want an object; the core rejects a raw string with 400 and no retry", obs.ProviderMeta["raw"])
+	} else if rawObj["body"] != body {
+		t.Fatalf("raw.body = %v, want the verbatim frame body", rawObj["body"])
 	}
 }
 

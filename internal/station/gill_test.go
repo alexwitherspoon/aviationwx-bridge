@@ -2,6 +2,7 @@ package station
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -319,8 +320,10 @@ func TestBuildGillObservation(t *testing.T) {
 	if !obs.ObservedAt.Equal(time.Date(2026, 12, 10, 11, 59, 50, 0, time.UTC)) {
 		t.Fatalf("observed_at = %v", obs.ObservedAt)
 	}
-	if obs.ProviderMeta["raw"] != fresh {
-		t.Fatalf("raw = %v", obs.ProviderMeta["raw"])
+	if rawObj, ok := obs.ProviderMeta["raw"].(map[string]interface{}); !ok {
+		t.Fatalf("raw = %T, want an object; the core rejects a raw string with 400 and no retry", obs.ProviderMeta["raw"])
+	} else if rawObj["body"] != fresh {
+		t.Fatalf("raw.body = %v, want the verbatim frame body", rawObj["body"])
 	}
 	if obs.ProviderMeta["api"] != gillAPIMeta {
 		t.Fatalf("api = %v", obs.ProviderMeta["api"])
@@ -365,5 +368,42 @@ func TestBuildGillObservation_PositiveOffsetLocalClockIsNotFuture(t *testing.T) 
 	body := "Q,180,000.06,133,000.21,2026-12-11T07:00:00,+05.0,0000"
 	if _, err := buildGillObservation(cfg, []byte(body), now); err != nil {
 		t.Fatalf("UTC+13 local clock: err = %v, want accepted", err)
+	}
+}
+
+// The core contract: provider_meta.raw must be a non-empty object
+// (weather-store.php rejects a string with 400, and a 400 is not queued
+// for retry). Pin the wire shape so a refactor back to a raw string fails
+// CI instead of silently dropping every Gill observation in the field.
+func TestGillWireRawIsObject(t *testing.T) {
+	cfg := config.Station{ID: "station-gill", Type: config.StationTypeGillASCII}
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	fresh := "Q,180,000.06,133,000.21,2026-12-10T11:59:50,+05.0,0000"
+	obs, err := buildGillObservation(cfg, []byte(fresh), now)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+
+	b, err := json.Marshal(weatherRequestFromObs(obs))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var wire map[string]interface{}
+	if err := json.Unmarshal(b, &wire); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	meta, ok := wire["provider_meta"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("provider_meta = %T, want object", wire["provider_meta"])
+	}
+	raw, ok := meta["raw"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("wire provider_meta.raw = %T, want object (a string is a 400 at the core)", meta["raw"])
+	}
+	if len(raw) == 0 {
+		t.Fatal("wire provider_meta.raw is empty; the core rejects empty")
+	}
+	if raw["body"] != fresh {
+		t.Fatalf("wire raw.body = %v, want the verbatim frame body", raw["body"])
 	}
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/signal"
@@ -28,6 +29,7 @@ import (
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/upload"
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/web"
 	"github.com/alexwitherspoon/aviationwx-bridge/pkg/health"
+	"golang.org/x/crypto/bcrypt"
 )
 
 func init() {
@@ -128,6 +130,70 @@ type CachedImage struct {
 // cameraRetryInterval is how often enabled cameras that failed to start at boot are retried.
 const cameraRetryInterval = 15 * time.Minute
 
+// runSetWebPassword implements the set-web-password CLI subcommand: it writes a bcrypt
+// hash of the new console password into global.json and exits. It reads and writes
+// global.json directly so a corrupt or unreadable config is never replaced by defaults:
+// a recovery tool must not wipe the rest of the configuration. This matches the config
+// service's own update path, which also models only the fields the binary knows, so the
+// reset should run against an image at least as new as the config's writer. The host
+// aviationwx CLI runs it inside the container (docker exec), then restarts the container.
+func runSetWebPassword(args []string) int {
+	if len(args) != 1 || args[0] == "" {
+		fmt.Fprintln(os.Stderr, "usage: bridge set-web-password NEW_PASSWORD")
+		return 2
+	}
+	configDir := os.Getenv("AVIATIONWX_CONFIG_DIR")
+	if configDir == "" {
+		configDir = "/data"
+	}
+	globalPath := filepath.Join(configDir, "global.json")
+
+	var gs config.GlobalSettings
+	original, readErr := os.ReadFile(globalPath)
+	if readErr == nil {
+		if err := json.Unmarshal(original, &gs); err != nil {
+			fmt.Fprintf(os.Stderr, "set-web-password: %s is corrupt (%v); refusing to overwrite it\n", globalPath, err)
+			return 1
+		}
+	} else if !os.IsNotExist(readErr) {
+		fmt.Fprintf(os.Stderr, "set-web-password: %v\n", readErr)
+		return 1
+	} else {
+		gs.Version = 2 // a missing file is a fresh install; write the current schema version
+	}
+
+	if gs.WebConsole == nil {
+		gs.WebConsole = &config.WebConsole{}
+	}
+	h, err := bcrypt.GenerateFromPassword([]byte(args[0]), bcrypt.DefaultCost)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "set-web-password: %v\n", err)
+		return 1
+	}
+	gs.WebConsole.PasswordHash = string(h)
+	gs.WebConsole.Password = ""
+
+	// Keep an atomic backup of the original, then write atomically so a failed or
+	// partial write never leaves the live config or its backup corrupt.
+	if readErr == nil {
+		if err := config.WriteFileAtomic(globalPath+".bak", original); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not backup global config: %v\n", err)
+		}
+	}
+	data, err := json.MarshalIndent(&gs, "", "  ")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "set-web-password: %v\n", err)
+		return 1
+	}
+	if err := config.WriteFileAtomic(globalPath, data); err != nil {
+		fmt.Fprintf(os.Stderr, "set-web-password: %v\n", err)
+		return 1
+	}
+
+	fmt.Fprintln(os.Stdout, "Web console password updated.")
+	return 0
+}
+
 func main() {
 	// Panic recovery - log crashes and exit gracefully
 	defer func() {
@@ -137,6 +203,18 @@ func main() {
 			os.Exit(2)
 		}
 	}()
+
+	// CLI subcommands run and exit; no args starts the server. An unknown first
+	// argument fails loudly rather than silently starting a second server.
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "set-web-password":
+			os.Exit(runSetWebPassword(os.Args[2:]))
+		default:
+			fmt.Fprintf(os.Stderr, "bridge: unknown command %q\n", os.Args[1])
+			os.Exit(2)
+		}
+	}
 
 	// Initialize logger
 	logger.Init()
@@ -254,7 +332,7 @@ func main() {
 	bridge.webServer = web.NewServer(web.ServerConfig{
 		ConfigService:             configService,
 		GetStatus:                 bridge.getStatusCached,
-		GetCaptureReadiness:       bridge.getCaptureReadiness,
+		GetReadiness:              bridge.getReadiness,
 		TestCamera:                bridge.testCamera,
 		TestUpload:                bridge.testUpload,
 		TestAPIBootstrap:          bridge.testAPIBootstrap,
@@ -298,7 +376,8 @@ func main() {
 		port := configService.GetWebPort()
 		log.Info("Web console available",
 			"url", fmt.Sprintf("http://localhost:%d", port),
-			"password", configService.GetWebPassword())
+			"username", configService.GetWebUsername(),
+			"password_set", configService.WebPasswordSet())
 		if err := bridge.webServer.Start(); err != nil {
 			log.Error("Web server error", "error", err)
 			webErrChan <- err
@@ -444,7 +523,7 @@ func cameraCaptureInterval(cam config.Camera) time.Duration {
 	return time.Duration(secs) * time.Second
 }
 
-// cameraStaleThreshold returns max(readyzMinStale, 3×capture interval), same formula as /readyz.
+// cameraStaleThreshold returns max(readyzMinStale, 3×capture interval), the stale-worker restart window.
 func cameraStaleThreshold(interval time.Duration) time.Duration {
 	if interval <= 0 {
 		interval = 60 * time.Second
@@ -457,7 +536,7 @@ func cameraStaleThreshold(interval time.Duration) time.Duration {
 	return threshold
 }
 
-// readyzMinStale is the minimum staleness window for /readyz and stale worker restart.
+// readyzMinStale is the minimum staleness window for the stale capture worker restart.
 func readyzMinStale() time.Duration {
 	return envDurationSeconds("AVIATIONWX_READYZ_STALE_SECONDS", 900)
 }
@@ -885,6 +964,8 @@ func (b *Bridge) createCamera(camConfig config.Camera) (camera.Camera, error) {
 			Username:  camConfig.RTSP.Username,
 			Password:  camConfig.RTSP.Password,
 			Substream: camConfig.RTSP.Substream,
+			TLSVerify: camConfig.RTSP.TLSVerify,
+			CAFile:    camConfig.RTSP.CAFile,
 		}
 	}
 
@@ -1538,14 +1619,11 @@ func (b *Bridge) buildStatus() interface{} {
 	return status
 }
 
-// getCaptureReadiness implements /readyz: reports not-ready (503) when enabled cameras have no recent successful capture.
-// Uses AVIATIONWX_READYZ_GRACE_SECONDS (default 600) after orchestrator start before enforcing staleness,
-// and AVIATIONWX_READYZ_STALE_SECONDS (default 900) as a minimum staleness window; per-camera threshold is
-// max(stale, 3*capture interval) so long-interval cameras are not flagged incorrectly.
-func (b *Bridge) getCaptureReadiness() (bool, string) {
-	grace := envDurationSeconds("AVIATIONWX_READYZ_GRACE_SECONDS", 600)
-	minStale := readyzMinStale()
-
+// getReadiness implements /readyz as process-level readiness: ready when the scheduler is
+// running and serving. Camera and weather staleness are per-source status in /api/status, not
+// readiness gates; the workers retry on their own, so a down source never marks the whole
+// bridge not-ready or triggers a container restart.
+func (b *Bridge) getReadiness() (bool, string) {
 	if b.orchestrator == nil {
 		hasEnabled := false
 		for _, c := range b.configService.ListCameras() {
@@ -1557,23 +1635,7 @@ func (b *Bridge) getCaptureReadiness() (bool, string) {
 		return readinessWithNilOrchestrator(hasEnabled)
 	}
 
-	running, uptime, points := b.orchestrator.GetCaptureReadinessPoints()
-	orch := scheduler.OrchestratorStatus{
-		Running:     running,
-		Uptime:      uptime,
-		CameraCount: len(points),
-		CameraStats: make([]scheduler.CameraStatus, len(points)),
-	}
-	for i, p := range points {
-		orch.CameraStats[i] = scheduler.CameraStatus{
-			CameraID: p.CameraID,
-			CaptureStats: scheduler.CaptureStats{
-				Interval: p.Interval,
-			},
-			LastSuccess: p.LastSuccess,
-		}
-	}
-	return evalCaptureReadiness(grace, minStale, orch, time.Now())
+	return evalProcessReadiness(scheduler.OrchestratorStatus{Running: b.orchestrator.Running()})
 }
 
 func envDurationSeconds(key string, defaultSec int) time.Duration {

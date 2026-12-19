@@ -4,6 +4,7 @@
   "web_console": {
     "enabled": true,
     "port": 1229,
+    "username": "admin",
     "password": "aviationwx"
   },
   "global": {

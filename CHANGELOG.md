@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Web console**: The console password is now stored as a bcrypt hash, with a legacy
+  plaintext fallback for installs upgraded from an older version until the password is
+  next changed. A forgotten password can be reset over SSH with
+  `sudo aviationwx set-web-password`.
+- **Security**: Failed console logins are throttled per source IP to bound brute force
+  on low-power devices.
+
+## [2.14.1] - 2026-12-17
+
+### Fixed
+- **Capture**: `rtsps://` capture now tolerates self-signed camera certificate sources. LAN cameras commonly present a self-signed cert and ffmpeg 9.x verifies TLS by default, so a base-image ffmpeg bump silently broke every such capture; the fix passes `-tls_verify 0` for `rtsps://` by default, with `rtsp.tls_verify` and `rtsp.ca_file` to opt back into verification or pin a specific CA. (#210)
+- **Health**: `/readyz` is now process-level (ready when the scheduler is running), so a down camera or weather source no longer marks the bridge unhealthy or triggers a container restart. Camera and source health is reported per source in `/api/status` and the console. (#211)
+- **Web console**: The dashboard no longer renders blank when the config is not yet loaded. (#212)
+- **Web console**: Camera previews no longer reload on failed capture attempts (the preview refresh is now gated on a successful capture, not every attempt). (#216)
+
+### Changed
+- **Web console**: The login is now a real username + password form (default `admin` / `aviationwx`) instead of a single password prompt, with a clear error on failed login, username-aware auth, and an explicit Sign out control. Console auth failures are logged, and `GET /api/config` no longer returns the stored console password. (#213)
+
+### Security
+- Escaped all operator-controlled values rendered in the console to close a stored-XSS path that could have exposed the console credential. (#213)
+
 ## [2.14.0] - 2026-12-10
 
 Security update, cut ahead of the station weather adapters: the Go toolchain moves to 1.27.5, a security release, and x/crypto to 0.61.0. The upload path (sftp over SSH) and the camera and HTTP paths (x/net) run on exactly that code.

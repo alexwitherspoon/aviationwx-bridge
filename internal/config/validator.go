@@ -92,6 +92,11 @@ func validateCamera(cam *Camera, index int) error {
 		if cam.RTSP.URL == "" {
 			return fmt.Errorf("rtsp.url is required")
 		}
+		// A ca_file with verification off is silently ignored, which would drop a
+		// certificate pin the operator intended. Fail fast instead.
+		if cam.RTSP.CAFile != "" && !cam.RTSP.TLSVerify {
+			return fmt.Errorf("rtsp.ca_file requires rtsp.tls_verify")
+		}
 	}
 
 	// Validate interval

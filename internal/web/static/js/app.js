@@ -57,50 +57,181 @@ const TIMEZONES = [
 /** Default web console listen port (matches bridge default when unset on disk). */
 const DEFAULT_WEB_CONSOLE_PORT = 1229;
 
-const WEB_AUTH_STORAGE_KEY = 'aviationwx_web_password';
+// Console credentials live in memory only, so no credential is written to
+// sessionStorage or localStorage. A page reload requires signing in again.
+let webUsername = '';
+let webPassword = '';
+
+function getWebUsername() {
+    return webUsername;
+}
+
+function setWebUsername(username) {
+    webUsername = String(username);
+}
 
 function getWebPassword() {
-    return sessionStorage.getItem(WEB_AUTH_STORAGE_KEY) || '';
+    return webPassword;
 }
 
 function setWebPassword(password) {
-    sessionStorage.setItem(WEB_AUTH_STORAGE_KEY, String(password));
+    webPassword = String(password);
 }
 
-function clearWebPassword() {
-    sessionStorage.removeItem(WEB_AUTH_STORAGE_KEY);
+function clearWebAuth() {
+    webUsername = '';
+    webPassword = '';
+}
+
+function isAuthenticated() {
+    const check = window.isConsoleAuthenticated;
+    if (typeof check !== 'function') {
+        return Boolean(getWebUsername() && getWebPassword());
+    }
+    return check(getWebUsername(), getWebPassword());
 }
 
 function authHeaders() {
-    const password = getWebPassword();
-    if (!password) {
+    const build = window.buildBasicAuthHeaders;
+    if (typeof build !== 'function') {
         return {};
     }
-    const encode = window.encodeBasicAuthHeader;
-    if (!encode) {
-        return {};
-    }
-    return { Authorization: encode('admin', password) };
+    return build(getWebUsername(), getWebPassword(), window.encodeBasicAuthHeader);
 }
 
-async function promptForWebPassword() {
-    const entered = window.prompt('Web console password:', 'aviationwx');
-    if (entered === null) {
-        return false;
+function showLoginError(message) {
+    const el = document.getElementById('loginError');
+    if (!el) return;
+    el.textContent = message;
+    el.style.display = 'block';
+}
+
+function hideLoginError() {
+    const el = document.getElementById('loginError');
+    if (el) el.style.display = 'none';
+}
+
+function showLoginScreen() {
+    // Make the app inert so keyboard Tab cannot reach controls hidden behind the
+    // overlay, and move focus into the login form.
+    const app = document.getElementById('app');
+    if (app) app.setAttribute('inert', '');
+    const el = document.getElementById('loginScreen');
+    if (el) el.style.display = 'flex';
+    setSignOutVisible(false);
+    const username = document.getElementById('loginUsername');
+    if (username) username.focus();
+}
+
+function hideLoginScreen() {
+    const app = document.getElementById('app');
+    if (app) app.removeAttribute('inert');
+    const el = document.getElementById('loginScreen');
+    if (el) el.style.display = 'none';
+}
+
+function setSignOutVisible(visible) {
+    const el = document.getElementById('signOutLink');
+    if (el) el.style.display = visible ? 'inline' : 'none';
+}
+
+/** Probe the console auth with entered credentials. Returns the HTTP status (0 on network error). */
+async function probeAuthWith(username, password) {
+    try {
+        const encode = window.encodeBasicAuthHeader;
+        const headers = encode ? { Authorization: encode(username, password) } : {};
+        const res = await fetch('/api/status', {
+            credentials: 'same-origin',
+            headers,
+        });
+        return res.status;
+    } catch {
+        return 0;
     }
-    setWebPassword(entered);
-    return true;
+}
+
+let loginResolve = null;
+
+/** Show the login form and resolve only after a successful sign-in. */
+function showLoginAndWait() {
+    showLoginScreen();
+    hideLoginError();
+    return new Promise((resolve) => {
+        loginResolve = resolve;
+    });
+}
+
+let loginInFlight = false;
+
+async function handleLoginSubmit(event) {
+    event.preventDefault();
+    if (loginInFlight) return;
+    const username = document.getElementById('loginUsername').value.trim();
+    const password = document.getElementById('loginPassword').value;
+    if (!username || !password) {
+        showLoginError('Enter a username and password');
+        return;
+    }
+    loginInFlight = true;
+    hideLoginError();
+    const status = await probeAuthWith(username, password);
+    loginInFlight = false;
+    if (status !== 401 && status !== 429 && status > 0) {
+        // Any response other than 401 (or the auth throttle's 429) means the server
+        // accepted the credentials; a degraded status (e.g. 503) must not block
+        // console access. Persist only after the probe so a failed attempt leaves
+        // nothing behind.
+        setWebUsername(username);
+        setWebPassword(password);
+        hideLoginScreen();
+        setSignOutVisible(true);
+        document.getElementById('loginPassword').value = '';
+        if (loginResolve) {
+            const resolve = loginResolve;
+            loginResolve = null;
+            resolve();
+        }
+        // If the app was already running (session-expiry re-login), leave it
+        // running; the gated polling resumes and refreshes the data.
+    } else if (status === 401) {
+        clearWebAuth();
+        showLoginError('Invalid username or password');
+    } else if (status === 429) {
+        clearWebAuth();
+        showLoginError('Too many failed login attempts. Wait a minute and try again.');
+    } else {
+        clearWebAuth();
+        showLoginError('Could not reach the console. Check the connection.');
+    }
+}
+
+function initLoginForm() {
+    const form = document.getElementById('loginForm');
+    if (form) {
+        form.addEventListener('submit', handleLoginSubmit);
+    }
+}
+
+function initSignOut() {
+    const el = document.getElementById('signOutLink');
+    if (el) {
+        el.addEventListener('click', (e) => {
+            e.preventDefault();
+            logout();
+        });
+    }
 }
 
 async function ensureAuth() {
-    if (getWebPassword()) {
+    if (getWebUsername() && getWebPassword()) {
+        setSignOutVisible(true);
         return;
     }
-    await promptForWebPassword();
+    await showLoginAndWait();
 }
 
-/** fetch with Basic Auth; on 401 clears cached password, re-prompts, and retries once. */
-async function fetchWithAuth(url, options = {}, retried = false) {
+/** fetch with Basic Auth; on 401 clears cached creds and shows the login form. */
+async function fetchWithAuth(url, options = {}) {
     const response = await fetch(url, {
         ...options,
         credentials: 'same-origin',
@@ -109,13 +240,19 @@ async function fetchWithAuth(url, options = {}, retried = false) {
             ...authHeaders(),
         },
     });
-    if (response.status === 401 && !retried) {
-        clearWebPassword();
-        if (await promptForWebPassword()) {
-            return fetchWithAuth(url, options, true);
-        }
+    if (response.status === 401) {
+        clearWebAuth();
+        showLoginScreen();
+        showLoginError('Your session expired. Sign in again.');
     }
     return response;
+}
+
+function logout() {
+    clearWebAuth();
+    // Reload to a clean unauthenticated state so no rendered data, previews, or
+    // in-flight state survive on the tab.
+    window.location.reload();
 }
 
 /** Object URLs for camera preview <img> tags (Authorization cannot be sent on img src). */
@@ -194,6 +331,8 @@ function hydratePreviewImages() {
 document.addEventListener('DOMContentLoaded', async () => {
     setupNavigation();
     populateTimezones();
+    initLoginForm();
+    initSignOut();
     await ensureAuth();
     await refreshStatus();
     await loadConfig();
@@ -1285,7 +1424,7 @@ function updateCameraOverview() {
             </div>
             <div class="camera-info">
                 <div class="camera-name">${escapeHtml(cam.name)}</div>
-                <div class="camera-meta">${cam.type} • ${cam.capture_interval_seconds}s interval</div>
+                <div class="camera-meta">${escapeHtml(cam.type)} • ${cam.capture_interval_seconds}s interval</div>
                 <div class="camera-status-info">${nextCaptureInfo} ${statusBadge}</div>
             </div>
             <div class="camera-status">
@@ -1298,15 +1437,17 @@ function updateCameraOverview() {
     
     hydratePreviewImages();
     startSmoothImageRefresh();
-    initLastDisplayedCaptureTimes();
+    initLastDisplayedSuccessTimes();
 }
 
-function initLastDisplayedCaptureTimes() {
+function initLastDisplayedSuccessTimes() {
     if (!status?.orchestrator) return;
     status.orchestrator.camera_stats?.forEach((cs) => {
-        const t = cs.capture_stats?.last_capture_time;
-        if (t) {
-            lastDisplayedCaptureTime.set(cs.camera_id, new Date(t).getTime());
+        const t = new Date(cs.last_success).getTime();
+        // Skip a camera that never captured (Go zero time) instead of seeding
+        // the map with a meaningless negative success timestamp.
+        if (t > 0) {
+            lastDisplayedSuccessTime.set(cs.camera_id, t);
         }
     });
 }
@@ -1539,7 +1680,7 @@ function buildCameraCardDetails(cam) {
     return `
         <div class="detail-row">
             <span class="label">Type</span>
-            <span class="value">${cam.type}</span>
+            <span class="value">${escapeHtml(cam.type)}</span>
         </div>
         <div class="detail-row">
             <span class="label">Capture Interval</span>
@@ -1551,11 +1692,11 @@ function buildCameraCardDetails(cam) {
         </div>
         <div class="detail-row">
             <span class="label">Upload User</span>
-            <span class="value">${cam.upload?.username || 'Not configured'}</span>
+            <span class="value">${escapeHtml(cam.upload?.username || 'Not configured')}</span>
         </div>
         <div class="detail-row">
             <span class="label">Upload Host</span>
-            <span class="value">${cam.upload?.host || 'upload.aviationwx.org'}</span>
+            <span class="value">${escapeHtml(cam.upload?.host || 'upload.aviationwx.org')}</span>
         </div>
         ${captureErrorText}
         ${uploadAttemptText}
@@ -1606,6 +1747,11 @@ let refreshFailures = 0;
 
 function startAutoRefresh() {
     const tick = async () => {
+        if (!isAuthenticated()) {
+            // Keep the refresh chain alive across sign-out so it resumes on re-login.
+            setTimeout(tick, 5000);
+            return;
+        }
         try {
             if (!(await refreshStatus())) {
                 throw new Error('status refresh failed');
@@ -1773,7 +1919,7 @@ function getCameraFormHtml(cam = null) {
                 <div class="form-group">
                     <label for="camName">Display Name</label>
                     <input type="text" id="camName" class="form-control" required
-                           value="${cam?.name || ''}"
+                           value="${escapeHtml(cam?.name || '')}"
                            placeholder="e.g., KORD West Camera">
                     <p class="form-help">
                         ${isEdit
@@ -1797,14 +1943,14 @@ function getCameraFormHtml(cam = null) {
                     <div class="form-group">
                         <label for="camSnapshotUrl">Snapshot URL</label>
                         <input type="url" id="camSnapshotUrl" class="form-control" 
-                               value="${cam?.snapshot_url || ''}"
+                               value="${escapeHtml(cam?.snapshot_url || '')}"
                                placeholder="http://192.168.1.100/snapshot.jpg">
                     </div>
                     <div class="form-row">
                         <div class="form-group">
                             <label for="camAuthUser">Camera Username</label>
                             <input type="text" id="camAuthUser" class="form-control" 
-                                   value="${cam?.auth?.username || ''}"
+                                   value="${escapeHtml(cam?.auth?.username || '')}"
                                    placeholder="admin">
                         </div>
                         <div class="form-group">
@@ -1819,14 +1965,14 @@ function getCameraFormHtml(cam = null) {
                     <div class="form-group">
                         <label for="camRtspUrl">RTSP URL</label>
                         <input type="text" id="camRtspUrl" class="form-control" 
-                               value="${cam?.rtsp?.url || ''}"
+                               value="${escapeHtml(cam?.rtsp?.url || '')}"
                                placeholder="rtsp://192.168.1.100:554/stream">
                     </div>
                     <div class="form-row">
                         <div class="form-group">
                             <label for="camRtspUser">RTSP Username</label>
                             <input type="text" id="camRtspUser" class="form-control" 
-                                   value="${cam?.rtsp?.username || ''}"
+                                   value="${escapeHtml(cam?.rtsp?.username || '')}"
                                    placeholder="admin">
                         </div>
                         <div class="form-group">
@@ -1841,7 +1987,7 @@ function getCameraFormHtml(cam = null) {
                     <div class="form-group">
                         <label for="camOnvifEndpoint">ONVIF Endpoint</label>
                         <input type="text" id="camOnvifEndpoint" class="form-control" 
-                               value="${cam?.onvif?.endpoint || ''}"
+                               value="${escapeHtml(cam?.onvif?.endpoint || '')}"
                                placeholder="http://192.168.1.100/onvif/device_service">
                         <small>Full ONVIF device service URL</small>
                     </div>
@@ -1849,7 +1995,7 @@ function getCameraFormHtml(cam = null) {
                         <div class="form-group">
                             <label for="camOnvifUser">ONVIF Username</label>
                             <input type="text" id="camOnvifUser" class="form-control" 
-                                   value="${cam?.onvif?.username || ''}"
+                                   value="${escapeHtml(cam?.onvif?.username || '')}"
                                    placeholder="admin">
                         </div>
                         <div class="form-group">
@@ -1861,7 +2007,7 @@ function getCameraFormHtml(cam = null) {
                     <div class="form-group">
                         <label for="camOnvifProfile">Profile Token (optional)</label>
                         <input type="text" id="camOnvifProfile" class="form-control" 
-                               value="${cam?.onvif?.profile_token || ''}"
+                               value="${escapeHtml(cam?.onvif?.profile_token || '')}"
                                placeholder="profile_1">
                         <small>Leave empty to use default profile</small>
                     </div>
@@ -1936,7 +2082,7 @@ function getCameraFormHtml(cam = null) {
                     <div class="form-group">
                         <label for="uploadUser">SFTP username (this camera)</label>
                         <input type="text" id="uploadUser" class="form-control" 
-                               value="${cam?.upload?.username || ''}"
+                               value="${escapeHtml(cam?.upload?.username || '')}"
                                required placeholder="e.g. account assigned to this camera">
                     </div>
                     <div class="form-group">
@@ -1953,7 +2099,7 @@ function getCameraFormHtml(cam = null) {
                 <div class="form-group">
                     <label for="uploadHost">Upload Server</label>
                     <input type="text" id="uploadHost" class="form-control" 
-                           value="${cam?.upload?.host || 'upload.aviationwx.org'}"
+                           value="${escapeHtml(cam?.upload?.host || 'upload.aviationwx.org')}"
                            readonly>
                     <p class="form-help">Default server for aviationwx.org</p>
                 </div>
@@ -1969,7 +2115,7 @@ function getCameraFormHtml(cam = null) {
                 <div class="form-group">
                     <label for="uploadBasePath">Upload Directory</label>
                     <input type="text" id="uploadBasePath" class="form-control" 
-                           value="${cam?.upload?.base_path || '/files'}"
+                           value="${escapeHtml(cam?.upload?.base_path || '/files')}"
                            placeholder="/files">
                     <p class="form-help">SFTP base directory for uploads (default: /files)</p>
                 </div>
@@ -2178,10 +2324,10 @@ async function testCamera() {
         } else {
             const errorText = await response.text();
             const msg = errorText.replace(/^Test failed: /, '').trim();
-            resultDiv.innerHTML = `<div class="test-result error">✗ ${msg || 'Snapshot failed'}</div>`;
+            resultDiv.innerHTML = `<div class="test-result error">✗ ${escapeHtml(msg || 'Snapshot failed')}</div>`;
         }
     } catch (err) {
-        resultDiv.innerHTML = `<div class="test-result error">✗ ${err.message}</div>`;
+        resultDiv.innerHTML = `<div class="test-result error">✗ ${escapeHtml(err.message)}</div>`;
     }
 }
 
@@ -2232,10 +2378,10 @@ async function testUpload() {
         if (result.status === 'ok') {
             resultDiv.innerHTML = '<div class="test-result success">✓ SFTP connection successful!</div>';
         } else {
-            resultDiv.innerHTML = `<div class="test-result error">✗ ${result.error || 'Connection failed'}</div>`;
+            resultDiv.innerHTML = `<div class="test-result error">✗ ${escapeHtml(result.error || 'Connection failed')}</div>`;
         }
     } catch (err) {
-        resultDiv.innerHTML = `<div class="test-result error">✗ ${err.message}</div>`;
+        resultDiv.innerHTML = `<div class="test-result error">✗ ${escapeHtml(err.message)}</div>`;
     }
 }
 
@@ -2258,6 +2404,7 @@ async function saveWebSettings() {
     try {
         // Handler replaces web_console wholesale; merge with GET snapshot so listen port is not cleared.
         const wc = { ...((config && config.web_console) || {}) };
+        delete wc.username; // The password form must not rewrite the username.
         if (!wc.port || wc.port <= 0) {
             wc.port = DEFAULT_WEB_CONSOLE_PORT;
         }
@@ -3040,7 +3187,7 @@ let maxLogLines = 500;
 function startLiveLogs() {
     // Poll Docker logs every 2 seconds
     setInterval(async () => {
-        if (logsPaused) return;
+        if (logsPaused || !isAuthenticated()) return;
         
         try {
             const response = await fetchWithAuth('/api/logs?tail=100');
@@ -3141,14 +3288,16 @@ document.addEventListener('keydown', (e) => {
     }
 });
 
-// Periodic refresh
+// Periodic refresh (skipped while not authenticated so it cannot 401-storm the login screen)
 setInterval(async () => {
-    await refreshStatus();
+    if (isAuthenticated()) {
+        await refreshStatus();
+    }
 }, 30000);
 
-// Smooth image refresh: only when a new capture exists (last_capture_time changed)
+// Smooth image refresh: only when a new successful capture exists (last_success changed)
 let imageRefreshIntervals = new Map();
-let lastDisplayedCaptureTime = new Map();
+let lastDisplayedSuccessTime = new Map();
 
 function startSmoothImageRefresh() {
     imageRefreshIntervals.forEach((interval) => clearInterval(interval));
@@ -3169,16 +3318,17 @@ function startSmoothImageRefresh() {
 }
 
 function smoothRefreshImage(cameraId) {
-    if (!window.shouldRefreshPreview?.(cameraId, lastDisplayedCaptureTime, status)) {
+    if (!isAuthenticated()) return;
+    if (!window.shouldRefreshPreview?.(cameraId, lastDisplayedSuccessTime, status)) {
         return;
     }
 
     const camStats = status?.orchestrator?.camera_stats?.find((cs) => cs.camera_id === cameraId);
-    const newCaptureTime = new Date(camStats.capture_stats.last_capture_time).getTime();
+    const newSuccessTime = new Date(camStats?.last_success).getTime();
 
     loadAuthenticatedPreview(cameraId).then(() => {
         if (previewBlobURLs.has(cameraId)) {
-            lastDisplayedCaptureTime.set(cameraId, newCaptureTime);
+            lastDisplayedSuccessTime.set(cameraId, newSuccessTime);
         }
     });
 }

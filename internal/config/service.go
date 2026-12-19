@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/hardware"
+	"golang.org/x/crypto/bcrypt"
 )
 
 // Service provides centralized config management with file-per-camera storage
@@ -97,9 +99,9 @@ func NewService(baseDir string) (*Service, error) {
 			TimeoutUploadSeconds:  300,
 			SNTP:                  &defaultSNTP,
 			WebConsole: &WebConsole{
-				Enabled:  true,
-				Port:     1229,
-				Password: "aviationwx",
+				Enabled:      true,
+				Port:         1229,
+				PasswordHash: defaultWebPasswordHash,
 			},
 		}
 		// Save defaults
@@ -172,14 +174,18 @@ func (s *Service) UpdateGlobal(fn func(*GlobalSettings) error) error {
 		return err
 	}
 
-	// Save to disk
+	// Save to disk atomically with a best-effort backup.
+	path := filepath.Join(s.baseDir, "global.json")
+	if _, err := os.Stat(path); err == nil {
+		if err := copyFile(path, path+".bak"); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not backup global config: %v\n", err)
+		}
+	}
 	data, err := json.MarshalIndent(updated, "", "  ")
 	if err != nil {
 		return err
 	}
-
-	path := filepath.Join(s.baseDir, "global.json")
-	if err := os.WriteFile(path, data, 0600); err != nil {
+	if err := WriteFileAtomic(path, data); err != nil {
 		return fmt.Errorf("write global config: %w", err)
 	}
 
@@ -361,18 +367,79 @@ func (s *Service) SSHKnownHostsPath() string {
 	return filepath.Join(s.baseDir, "ssh_known_hosts")
 }
 
+// webConsoleUsername returns the web console username with the default fallback.
+func webConsoleUsername(wc *WebConsole) string {
+	if wc == nil || wc.Username == "" {
+		return "admin"
+	}
+	return wc.Username
+}
+
+// webConsolePassword returns the web console password with the default fallback (used by
+// the legacy plaintext verification path and GetWebPassword; a hashed password is
+// verified via webPasswordMatches, not here).
+func webConsolePassword(wc *WebConsole) string {
+	if wc == nil || wc.Password == "" {
+		return "aviationwx"
+	}
+	return wc.Password
+}
+
+// GetWebUsername returns the web console username
+func (s *Service) GetWebUsername() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return webConsoleUsername(s.global.WebConsole)
+}
+
 // GetWebPassword returns the web console password
 func (s *Service) GetWebPassword() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return webConsolePassword(s.global.WebConsole)
+}
 
-	if s.global.WebConsole == nil {
-		return "aviationwx"
+// defaultWebPasswordHash is the bcrypt hash of the default console password, computed once
+// so a fresh install never stores the plaintext default on disk.
+var defaultWebPasswordHash = func() string {
+	h, err := bcrypt.GenerateFromPassword([]byte("aviationwx"), bcrypt.DefaultCost)
+	if err != nil {
+		return "" // auth falls back to the default value
 	}
-	if s.global.WebConsole.Password != "" {
-		return s.global.WebConsole.Password
+	return string(h)
+}()
+
+// webPasswordSet reports whether a web console password is configured (hashed or legacy).
+func webPasswordSet(wc *WebConsole) bool {
+	return wc != nil && (wc.PasswordHash != "" || wc.Password != "")
+}
+
+// webPasswordMatches verifies a submitted password against the stored hash, falling
+// back to the legacy plaintext value so existing configs keep working during migration.
+func webPasswordMatches(wc *WebConsole, password string) bool {
+	if wc != nil && wc.PasswordHash != "" {
+		return bcrypt.CompareHashAndPassword([]byte(wc.PasswordHash), []byte(password)) == nil
 	}
-	return "aviationwx"
+	return subtle.ConstantTimeCompare([]byte(password), []byte(webConsolePassword(wc))) == 1
+}
+
+// WebPasswordSet reports whether a web console password is configured.
+func (s *Service) WebPasswordSet() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return webPasswordSet(s.global.WebConsole)
+}
+
+// VerifyWebCredentials reports whether the submitted username and password match the
+// current web console credentials, from one snapshot and verifying the password
+// against its stored hash.
+func (s *Service) VerifyWebCredentials(username, password string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if subtle.ConstantTimeCompare([]byte(username), []byte(webConsoleUsername(s.global.WebConsole))) != 1 {
+		return false
+	}
+	return webPasswordMatches(s.global.WebConsole, password)
 }
 
 // GetWebPort returns the web console port
@@ -447,6 +514,41 @@ func (s *Service) reload() error {
 	return nil
 }
 
+// WriteFileAtomic writes data to path atomically: it writes to a same-directory temp
+// file, syncs it, then renames over the destination, so a failed or partial write can
+// never leave a truncated file at path (see CODE_STYLE.md "Atomic writes").
+func WriteFileAtomic(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".config-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op once renamed
+	if err := tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	if dir, err := os.Open(filepath.Dir(path)); err == nil {
+		_ = dir.Sync()
+		_ = dir.Close()
+	}
+	return nil
+}
+
 // saveGlobal saves global config to disk (caller must hold lock)
 func (s *Service) saveGlobal() error {
 	path := filepath.Join(s.baseDir, "global.json")
@@ -466,7 +568,7 @@ func (s *Service) saveGlobal() error {
 	}
 
 	// Write with proper permissions (0600 = owner read/write; holds API key + console password)
-	if err := os.WriteFile(path, data, 0600); err != nil {
+	if err := WriteFileAtomic(path, data); err != nil {
 		return fmt.Errorf("write global config: %w", err)
 	}
 

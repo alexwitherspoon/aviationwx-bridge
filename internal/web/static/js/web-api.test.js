@@ -3,17 +3,28 @@
  */
 import test from 'node:test';
 import assert from 'node:assert';
-import { shouldRetryAuth } from './web-api.js';
+import { buildBasicAuthHeaders, isConsoleAuthenticated } from './web-api.js';
 
-test('shouldRetryAuth is true for 401 on first attempt', () => {
-    assert.strictEqual(shouldRetryAuth(401, false), true);
+test('buildBasicAuthHeaders returns no header when username is empty', () => {
+    assert.deepEqual(buildBasicAuthHeaders('', 'pass', (u, p) => `Basic ${u}:${p}`), {});
 });
 
-test('shouldRetryAuth is false after retry', () => {
-    assert.strictEqual(shouldRetryAuth(401, true), false);
+test('buildBasicAuthHeaders returns no header when password is empty', () => {
+    assert.deepEqual(buildBasicAuthHeaders('user', '', (u, p) => `Basic ${u}:${p}`), {});
 });
 
-test('shouldRetryAuth is false for other status codes', () => {
-    assert.strictEqual(shouldRetryAuth(403, false), false);
-    assert.strictEqual(shouldRetryAuth(200, false), false);
+test('buildBasicAuthHeaders returns the Authorization header for both credentials', () => {
+    const headers = buildBasicAuthHeaders('user', 'pass', (u, p) => `Basic ${u}:${p}`);
+    assert.deepEqual(headers, { Authorization: 'Basic user:pass' });
+});
+
+test('buildBasicAuthHeaders returns no header when encode is missing', () => {
+    assert.deepEqual(buildBasicAuthHeaders('user', 'pass'), {});
+});
+
+test('isConsoleAuthenticated is true only when both credentials are present', () => {
+    assert.strictEqual(isConsoleAuthenticated('user', 'pass'), true);
+    assert.strictEqual(isConsoleAuthenticated('', 'pass'), false);
+    assert.strictEqual(isConsoleAuthenticated('user', ''), false);
+    assert.strictEqual(isConsoleAuthenticated('', ''), false);
 });

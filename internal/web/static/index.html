@@ -10,6 +10,23 @@
     <link rel="stylesheet" href="/css/style.css">
 </head>
 <body>
+    <!-- Login screen: shown until the operator authenticates -->
+    <div id="loginScreen" style="display:none">
+        <div class="login-card">
+            <h1 class="login-title">AviationWX.org Bridge</h1>
+            <p class="login-subtitle">Sign in to the web console</p>
+            <form id="loginForm" autocomplete="on">
+                <label for="loginUsername">Username</label>
+                <input type="text" id="loginUsername" class="form-control" autocomplete="username" spellcheck="false" autocapitalize="none">
+                <label for="loginPassword">Password</label>
+                <input type="password" id="loginPassword" class="form-control" autocomplete="current-password">
+                <div id="loginError" class="login-error" style="display:none" role="alert">Invalid username or password</div>
+                <button type="submit" id="loginSubmit" class="btn btn-primary btn-block">Sign in</button>
+            </form>
+            <p class="login-forgot">Forgot your password? SSH into this device and run <code>sudo aviationwx set-web-password 'a new password'</code>.</p>
+        </div>
+    </div>
+
     <div id="app">
         <!-- Navigation -->
         <nav class="nav">
@@ -32,6 +49,7 @@
                 <span class="status-dot" id="statusDot"></span>
                 <span class="status-text" id="statusText">Connecting...</span>
             </div>
+            <a href="#" id="signOutLink" class="nav-signout" style="display:none">Sign out</a>
         </nav>
 
         <!-- Main Content -->
@@ -486,6 +504,7 @@
 
     <script type="module">
         import { buildCameraConfigFromFormValues, uploadCredentialKey, findConflictingCameraId, slugCameraIdFromName, encodeBasicAuthHeader } from '/js/form-utils.js';
+        import { buildBasicAuthHeaders, isConsoleAuthenticated } from '/js/web-api.js';
         import { shouldRefreshPreview } from '/js/preview-refresh.js';
         import { shouldSkipSettingsHydrate, shouldWarnBeforePageLeave } from '/js/settings-draft.js';
         import { formatObservationAge, formatRawPayload, consumeSSEBuffer, discoverHostValue } from '/js/weather-display.js';
@@ -503,6 +522,8 @@
         window.findConflictingCameraId = findConflictingCameraId;
         window.slugCameraIdFromName = slugCameraIdFromName;
         window.encodeBasicAuthHeader = encodeBasicAuthHeader;
+        window.buildBasicAuthHeaders = buildBasicAuthHeaders;
+        window.isConsoleAuthenticated = isConsoleAuthenticated;
         window.shouldRefreshPreview = shouldRefreshPreview;
         window.shouldSkipSettingsHydrate = shouldSkipSettingsHydrate;
         window.shouldWarnBeforePageLeave = shouldWarnBeforePageLeave;

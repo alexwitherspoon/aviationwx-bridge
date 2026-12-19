@@ -2,17 +2,18 @@ package web
 
 import (
 	"context"
-	"crypto/subtle"
 	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/camera"
@@ -22,6 +23,7 @@ import (
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/paths"
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/station"
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/upload"
+	"golang.org/x/crypto/bcrypt"
 )
 
 //go:embed static/*
@@ -89,6 +91,31 @@ func redactAPIKeyInConfigMap(out map[string]interface{}) {
 	out["api"] = api
 }
 
+// redactWebConsoleInConfigMap removes the web_console password fields (password and
+// password_hash) from a GET /api/config map and adds password_set, so the stored console
+// password is not returned to the client.
+func redactWebConsoleInConfigMap(out map[string]interface{}) {
+	raw, ok := out["web_console"]
+	if !ok || raw == nil {
+		return
+	}
+	wc, ok := raw.(map[string]interface{})
+	if !ok {
+		return
+	}
+	pw, _ := wc["password"].(string)
+	hash, _ := wc["password_hash"].(string)
+	delete(wc, "password")
+	delete(wc, "password_hash")
+	wc["password_set"] = strings.TrimSpace(hash) != "" || strings.TrimSpace(pw) != ""
+	// The deprecated basic_auth block also carries a password; redact it too.
+	if ba, ok := wc["basic_auth"].(map[string]interface{}); ok {
+		delete(ba, "password")
+		wc["basic_auth"] = ba
+	}
+	out["web_console"] = wc
+}
+
 // validateONVIFCameraForPost ensures ONVIF cameras have a usable endpoint and credentials after normalization.
 func validateONVIFCameraForPost(cam *config.Camera) error {
 	if cam.ONVIF == nil {
@@ -121,9 +148,14 @@ type Server struct {
 	server        *http.Server
 	log           *logger.Logger
 
+	// Failed console auth attempts keyed by remote IP, to slow brute force that would
+	// otherwise spend a bcrypt compare on every try.
+	authLock     sync.Mutex
+	authFailures map[string]*authFailure
+
 	// Callbacks to bridge services
 	getStatus                 func() interface{}
-	getCaptureReadiness       func() (ok bool, reason string)
+	getReadiness              func() (ok bool, reason string)
 	testCamera                func(camConfig config.Camera) ([]byte, error)
 	testUpload                func(uploadConfig config.Upload) error
 	testAPIBootstrap          func(key, baseURL string) (map[string]interface{}, error)
@@ -138,10 +170,10 @@ type Server struct {
 type ServerConfig struct {
 	ConfigService *config.Service
 	GetStatus     func() interface{}
-	// GetCaptureReadiness, if non-nil, backs GET /readyz for host-side capture health checks (no auth).
-	GetCaptureReadiness func() (ok bool, reason string)
-	TestCamera          func(camConfig config.Camera) ([]byte, error)
-	TestUpload          func(uploadConfig config.Upload) error
+	// GetReadiness, if non-nil, backs GET /readyz and /healthz with process-level readiness (no auth).
+	GetReadiness func() (ok bool, reason string)
+	TestCamera   func(camConfig config.Camera) ([]byte, error)
+	TestUpload   func(uploadConfig config.Upload) error
 	// TestAPIBootstrap probes GET /v1/bridge/bootstrap with optional unsaved key/base_url.
 	TestAPIBootstrap func(key, baseURL string) (map[string]interface{}, error)
 	// TestAPIHealth posts one health heartbeat using the configured reporter.
@@ -161,8 +193,9 @@ func NewServer(cfg ServerConfig) *Server {
 		configService:             cfg.ConfigService,
 		mux:                       http.NewServeMux(),
 		log:                       logger.Default(),
+		authFailures:              make(map[string]*authFailure),
 		getStatus:                 cfg.GetStatus,
-		getCaptureReadiness:       cfg.GetCaptureReadiness,
+		getReadiness:              cfg.GetReadiness,
 		testCamera:                cfg.TestCamera,
 		testUpload:                cfg.TestUpload,
 		testAPIBootstrap:          cfg.TestAPIBootstrap,
@@ -232,16 +265,127 @@ func (s *Server) GetMux() *http.ServeMux {
 	return s.mux
 }
 
-// Middleware
+// credentialsValid reports whether the request carries the console username and password.
+// The Service verifies the username and password from one config snapshot, checking the
+// password against its stored hash.
+func (s *Server) credentialsValid(r *http.Request) bool {
+	username, password, ok := r.BasicAuth()
+	if !ok {
+		return false
+	}
+	return s.configService.VerifyWebCredentials(username, password)
+}
+
+// sanitizeLogValue removes control characters from a caller-supplied value so it
+// cannot inject fake records into the log stream.
+func sanitizeLogValue(v string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, v)
+}
+
+// authFailure tracks failed console logins for one remote IP inside a window.
+type authFailure struct {
+	count       int
+	windowStart time.Time
+}
+
+const (
+	authMaxFailures = 8
+	authWindow      = time.Minute
+)
+
+// authThrottled reports whether the remote IP has exhausted its failed-login budget.
+func (s *Server) authThrottled(ip string) bool {
+	s.authLock.Lock()
+	defer s.authLock.Unlock()
+	f, ok := s.authFailures[ip]
+	if !ok {
+		return false
+	}
+	if time.Since(f.windowStart) > authWindow {
+		delete(s.authFailures, ip)
+		return false
+	}
+	return f.count >= authMaxFailures
+}
+
+func (s *Server) recordAuthFailure(ip string) {
+	s.authLock.Lock()
+	defer s.authLock.Unlock()
+	if f, ok := s.authFailures[ip]; ok && time.Since(f.windowStart) <= authWindow {
+		f.count++
+		return
+	}
+	if len(s.authFailures) >= 1024 {
+		s.sweepAuthFailuresLocked()
+	}
+	s.authFailures[ip] = &authFailure{count: 1, windowStart: time.Now()}
+}
+
+// sweepAuthFailuresLocked removes expired throttle entries (caller holds authLock).
+func (s *Server) sweepAuthFailuresLocked() {
+	for k, f := range s.authFailures {
+		if time.Since(f.windowStart) > authWindow {
+			delete(s.authFailures, k)
+		}
+	}
+}
+
+func (s *Server) clearAuthFailures(ip string) {
+	s.authLock.Lock()
+	defer s.authLock.Unlock()
+	delete(s.authFailures, ip)
+}
+
+func remoteIP(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	return host
+}
+
+// checkAuth verifies the console auth for a request and enforces the failed-login
+// throttle. It returns authed (valid credentials) and throttled (the IP is locked
+// out). Only requests that sent an Authorization header count toward the budget, so
+// a browser loading the login page does not consume it.
+func (s *Server) checkAuth(r *http.Request) (authed, throttled bool) {
+	ip := remoteIP(r.RemoteAddr)
+	if s.authThrottled(ip) {
+		return false, true
+	}
+	if r.Header.Get("Authorization") == "" {
+		return false, false
+	}
+	if s.credentialsValid(r) {
+		s.clearAuthFailures(ip)
+		return true, false
+	}
+	username, _, _ := r.BasicAuth()
+	s.log.Warn("web console auth failed", "username", sanitizeLogValue(username), "remote", ip)
+	s.recordAuthFailure(ip)
+	return false, false
+}
+
+// writeAuthThrottled responds 429 with a Retry-After, so clients wait out the window
+// instead of looping.
+func writeAuthThrottled(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "60")
+	http.Error(w, "Too many failed login attempts", http.StatusTooManyRequests)
+}
 
 func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// Check for basic auth
-		_, password, ok := r.BasicAuth()
-		expectedPassword := s.configService.GetWebPassword()
-		// Use constant-time comparison to prevent timing attacks
-		passwordMatch := subtle.ConstantTimeCompare([]byte(password), []byte(expectedPassword)) == 1
-		if !ok || !passwordMatch {
+		authed, throttled := s.checkAuth(r)
+		if throttled {
+			writeAuthThrottled(w)
+			return
+		}
+		if !authed {
 			// Do not set WWW-Authenticate. The console SPA sends Authorization
 			// via fetch and prompts for the password in JS. A Basic challenge
 			// makes browsers show a second username/password dialog when
@@ -263,12 +407,13 @@ func (s *Server) staticMiddleware(fileServer http.Handler) http.HandlerFunc {
 			return
 		}
 
-		// All other static files require auth
-		_, password, ok := r.BasicAuth()
-		expectedPassword := s.configService.GetWebPassword()
-		// Use constant-time comparison to prevent timing attacks
-		passwordMatch := subtle.ConstantTimeCompare([]byte(password), []byte(expectedPassword)) == 1
-		if !ok || !passwordMatch {
+		// All other static files require auth, under the same throttle.
+		authed, throttled := s.checkAuth(r)
+		if throttled {
+			writeAuthThrottled(w)
+			return
+		}
+		if !authed {
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
 		}
@@ -322,6 +467,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		out["max_concurrent_captures"] = effectiveMCC
 		out["max_concurrent_captures_auto"] = autoMCC
 		redactAPIKeyInConfigMap(out)
+		redactWebConsoleInConfigMap(out)
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(out)
 
@@ -361,12 +507,47 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		if updates.WebConsole != nil {
+			// Normalize and constrain the username: Basic Auth splits on the first
+			// colon, so a colon breaks login, and leading/trailing spaces would
+			// mismatch the login form's trim.
+			updates.WebConsole.Username = strings.TrimSpace(updates.WebConsole.Username)
+			if strings.Contains(updates.WebConsole.Username, ":") {
+				http.Error(w, "web_console.username cannot contain ':'", http.StatusBadRequest)
+				return
+			}
+		}
+
 		err = s.configService.UpdateGlobal(func(g *config.GlobalSettings) error {
 			// Nested sections first (full replacements from JSON)
 			if updates.Timezone != "" {
 				g.Timezone = updates.Timezone
 			}
 			if updates.WebConsole != nil {
+				newPassword := updates.WebConsole.Password
+				// The server owns password_hash; ignore anything the client sends and
+				// only preserve the current hash or hash a genuinely new password below.
+				updates.WebConsole.PasswordHash = ""
+				// The GET snapshot redacts the password, so a PUT that omits it
+				// must keep the current value rather than reset to the default.
+				if g.WebConsole != nil {
+					if newPassword == "" {
+						updates.WebConsole.PasswordHash = g.WebConsole.PasswordHash
+						updates.WebConsole.Password = g.WebConsole.Password
+					}
+					if updates.WebConsole.Username == "" {
+						updates.WebConsole.Username = g.WebConsole.Username
+					}
+				}
+				if newPassword != "" {
+					// A genuinely new plaintext password: hash it and drop the legacy value.
+					h, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
+					if err != nil {
+						return err
+					}
+					updates.WebConsole.PasswordHash = string(h)
+					updates.WebConsole.Password = ""
+				}
 				g.WebConsole = updates.WebConsole
 			}
 			if updates.Global != nil {
@@ -988,7 +1169,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(status)
 }
 
-// handleReadyz reports capture pipeline readiness. Returns 503 when enabled cameras lack a recent successful capture.
+// handleReadyz reports process-level readiness. Returns 503 when the scheduler is not running.
 // No authentication. For host watchdog and Docker health checks.
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -996,17 +1177,17 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.getCaptureReadiness == nil {
+	if s.getReadiness == nil {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]string{
 			"status": "unknown",
-			"detail": "capture readiness not configured",
+			"detail": "readiness not configured",
 		})
 		return
 	}
 
 	// Finish before Docker health timeout (5s) even under load.
-	ok, reason, completed := runReadinessWithTimeout(4*time.Second, s.getCaptureReadiness)
+	ok, reason, completed := runReadinessWithTimeout(4*time.Second, s.getReadiness)
 	body := map[string]interface{}{
 		"status":    "ready",
 		"timestamp": time.Now().UTC().Format(time.RFC3339),
@@ -1077,11 +1258,11 @@ func (s *Server) buildHealthStatus() map[string]interface{} {
 		}
 	}
 
-	if s.getCaptureReadiness != nil {
-		ok, reason := s.getCaptureReadiness()
+	if s.getReadiness != nil {
+		ok, reason := s.getReadiness()
 		if !ok {
 			health["status"] = "unhealthy"
-			appendHealthDetail(health, "capture not ready: "+reason)
+			appendHealthDetail(health, "not ready: "+reason)
 		}
 	}
 

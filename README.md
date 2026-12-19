@@ -43,7 +43,11 @@ curl -fsSL https://raw.githubusercontent.com/alexwitherspoon/aviationwx-bridge/m
 
 **After installation:**
 - Web console: `http://<your-device-ip>:1229`
-- Default password: `aviationwx` (change this immediately!)
+- Default username/password: `admin` / `aviationwx` (change this immediately!)
+- Forgot the console password? SSH into the device and run
+  `sudo aviationwx set-web-password 'a new password'` to reset it. The command writes the
+  new password as a hash and restarts the bridge container. It requires a bridge image
+  that supports the command; if the image is older, update the bridge first.
 - Updates are checked on boot and once per day (systemd timer)
 - New GitHub releases apply automatically when the supervisor finds a newer version (see [Updates](#updates))
 
@@ -87,7 +91,7 @@ services:
 
 **We provide:**
 - Semantic versioned Docker images (`:latest`, `:1.0.0`, `:1.0`)
-- Health: `/readyz` (capture readiness, used by Docker); `/healthz` (process status)
+- Health: `/readyz` (process readiness, used by Docker and the watchdog); `/healthz` (aggregated status)
 - Changelog with breaking changes clearly marked
 
 ---

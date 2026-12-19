@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/hardware"
+	"golang.org/x/crypto/bcrypt"
 )
 
 func TestNewService(t *testing.T) {
@@ -587,6 +588,92 @@ func TestGetWebPassword(t *testing.T) {
 	password = svc.GetWebPassword()
 	if password != "newpassword" {
 		t.Errorf("Expected password 'newpassword', got %s", password)
+	}
+}
+
+func TestVerifyWebCredentials(t *testing.T) {
+	tmpDir := t.TempDir()
+	svc, _ := NewService(tmpDir)
+
+	t.Run("default credentials", func(t *testing.T) {
+		if !svc.VerifyWebCredentials("admin", "aviationwx") {
+			t.Error("default admin/aviationwx should verify")
+		}
+		if svc.VerifyWebCredentials("admin", "wrong") {
+			t.Error("wrong password should not verify")
+		}
+		if svc.VerifyWebCredentials("other", "aviationwx") {
+			t.Error("wrong username should not verify")
+		}
+	})
+
+	t.Run("hashed password", func(t *testing.T) {
+		h, err := bcrypt.GenerateFromPassword([]byte("s3cret"), bcrypt.MinCost)
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc.UpdateGlobal(func(g *GlobalSettings) error {
+			g.WebConsole.PasswordHash = string(h)
+			g.WebConsole.Password = ""
+			return nil
+		})
+		if !svc.VerifyWebCredentials("admin", "s3cret") {
+			t.Error("hashed password should verify")
+		}
+		if svc.VerifyWebCredentials("admin", "wrong") {
+			t.Error("wrong password should not verify against hash")
+		}
+	})
+
+	t.Run("legacy plaintext fallback", func(t *testing.T) {
+		svc.UpdateGlobal(func(g *GlobalSettings) error {
+			g.WebConsole.PasswordHash = ""
+			g.WebConsole.Password = "legacy"
+			return nil
+		})
+		if !svc.VerifyWebCredentials("admin", "legacy") {
+			t.Error("legacy plaintext password should verify")
+		}
+		if svc.VerifyWebCredentials("admin", "wrong") {
+			t.Error("wrong password should not verify against legacy value")
+		}
+	})
+}
+
+func TestWebPasswordSet(t *testing.T) {
+	tmpDir := t.TempDir()
+	svc, _ := NewService(tmpDir)
+
+	// The on-disk default seeds a hashed default password, so a fresh config
+	// reports a password set (the default is effective).
+	if !svc.WebPasswordSet() {
+		t.Error("default-seeded config should report a password set")
+	}
+
+	svc.UpdateGlobal(func(g *GlobalSettings) error {
+		g.WebConsole.PasswordHash = ""
+		g.WebConsole.Password = ""
+		return nil
+	})
+	if svc.WebPasswordSet() {
+		t.Error("cleared config should not report a password set")
+	}
+
+	svc.UpdateGlobal(func(g *GlobalSettings) error {
+		g.WebConsole.PasswordHash = "hash"
+		return nil
+	})
+	if !svc.WebPasswordSet() {
+		t.Error("hash set should report a password set")
+	}
+
+	svc.UpdateGlobal(func(g *GlobalSettings) error {
+		g.WebConsole.PasswordHash = ""
+		g.WebConsole.Password = "legacy"
+		return nil
+	})
+	if !svc.WebPasswordSet() {
+		t.Error("legacy plaintext set should report a password set")
 	}
 }
 

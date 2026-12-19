@@ -53,6 +53,11 @@ type RTSPConfig struct {
 	Username  string
 	Password  string
 	Substream bool
+	// TLSVerify opts back into certificate verification for rtsps:// sources.
+	// Default is verify off, since LAN cameras commonly use self-signed certs.
+	TLSVerify bool
+	// CAFile, when TLSVerify is set, pins the source by trusting this CA bundle.
+	CAFile string
 }
 
 // Error types for camera operations

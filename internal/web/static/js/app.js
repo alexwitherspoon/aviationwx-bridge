@@ -184,6 +184,10 @@ async function handleLoginSubmit(event) {
         setWebUsername(username);
         setWebPassword(password);
         hideLoginScreen();
+        // Gate now, before the first /api/status resolves: while status is null the
+        // gate keeps the app inert, so a stalled initial status cannot leave the
+        // console usable with the shipped credential. refreshStatus resolves it.
+        updateForcePasswordGate();
         setSignOutVisible(true);
         document.getElementById('loginPassword').value = '';
         if (loginResolve) {
@@ -301,8 +305,15 @@ function showForcePasswordError(message) {
 /** Show the forced password-change screen while the default credentials are in use.
  *  Until a status check confirms the password is not the default, keep the console
  *  gated: a status timeout right after login must not leave the console usable with
- *  the shipped credential. */
+ *  the shipped credential. Never touches the gate while the login form is up. */
 function updateForcePasswordGate() {
+    const login = document.getElementById('loginScreen');
+    if (login && login.style.display === 'flex') {
+        // The login overlay is active (e.g. after a 401). Leave the gate and app
+        // inert alone here: the login overlay already keeps the app inert, and
+        // stacking the gate over it would cover the sign-in form.
+        return;
+    }
     if (!status || status.console_password_default) {
         showForcePasswordScreen();
     } else {
@@ -312,11 +323,12 @@ function updateForcePasswordGate() {
 
 async function saveForcedPassword(event) {
     event.preventDefault();
-    // Trim so the value stored is the value the operator signs in with; the server
-    // rejects a default with surrounding whitespace as the default, not a new one.
-    const password = document.getElementById('forcePassword').value.trim();
-    const confirm = document.getElementById('forcePasswordConfirm').value.trim();
-    if (!password || !confirm) {
+    // Keep the entered bytes as the password so it matches what the operator signs
+    // in with (the login form does not trim); validate against the trimmed value so
+    // the default or a whitespace-only value is still rejected.
+    const password = document.getElementById('forcePassword').value;
+    const confirm = document.getElementById('forcePasswordConfirm').value;
+    if (!password.trim() || !confirm.trim()) {
         showForcePasswordError('Enter and confirm a new password');
         return;
     }
@@ -324,7 +336,7 @@ async function saveForcedPassword(event) {
         showForcePasswordError('Passwords do not match');
         return;
     }
-    if (password === 'aviationwx') {
+    if (password.trim() === 'aviationwx') {
         showForcePasswordError('Choose a password other than the default');
         return;
     }
@@ -2417,10 +2429,10 @@ async function testUpload() {
 
 // Settings
 async function saveWebSettings() {
-    // Trim so the stored value is the one the operator signs in with, matching the
-    // forced first-use change and the server's rejection of a whitespace-only value.
-    const password = document.getElementById('webPassword').value.trim();
-    if (!password) {
+    // Keep the entered bytes as the password so it matches what the operator signs
+    // in with (the login form does not trim); reject an empty trimmed value.
+    const password = document.getElementById('webPassword').value;
+    if (!password.trim()) {
         alert('Please enter a password');
         return;
     }

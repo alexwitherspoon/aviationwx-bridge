@@ -516,17 +516,19 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "web_console.username cannot contain ':'", http.StatusBadRequest)
 				return
 			}
-			// Trim the password so a variant like " aviationwx " cannot slip past the
-			// default check and reopen the forced-change gate under a new value. A
-			// whitespace-only value is not a password: reject it rather than read it
-			// as an omitted password and silently retain the old credential.
+			// Validate against the trimmed value so a variant like " aviationwx " cannot slip
+			// past the default check and reopen the forced-change gate, and a
+			// whitespace-only value is rejected rather than read as an omitted password.
+			// The stored password keeps the entered bytes: the login form sends it
+			// untrimmed, so trimming here would lock the operator out of a password
+			// they set with surrounding spaces.
 			rawPassword := updates.WebConsole.Password
-			updates.WebConsole.Password = strings.TrimSpace(rawPassword)
-			if rawPassword != "" && updates.WebConsole.Password == "" {
+			trimmed := strings.TrimSpace(rawPassword)
+			if rawPassword != "" && trimmed == "" {
 				http.Error(w, "web_console.password cannot be only whitespace", http.StatusBadRequest)
 				return
 			}
-			if updates.WebConsole.Password == "aviationwx" {
+			if trimmed == "aviationwx" {
 				http.Error(w, "web_console.password must differ from the default", http.StatusBadRequest)
 				return
 			}

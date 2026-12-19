@@ -468,3 +468,90 @@ func TestGillTestCancelledContextBeatsLateFrame(t *testing.T) {
 		t.Fatalf("returned after %s, want the 100 ms deadline, not the 300 ms frame", elapsed)
 	}
 }
+
+// TestGillSourceDeliveryBoundToSource pins that a frame queued on a source
+// that a config change replaced is dropped: after the replacement the
+// station belongs to the new source, and the old frame would hit the
+// replacement's emit budget, status, and POST path. The replacement's own
+// delivery must still work.
+func TestGillSourceDeliveryBoundToSource(t *testing.T) {
+	serveA := func(t *testing.T, conn net.Conn) {
+		defer conn.Close()
+		writeGillFrame(t, conn, freshGillBody())
+		time.Sleep(500 * time.Millisecond)
+	}
+	// Gateway B accepts the stream but stays silent: the only delivery that
+	// can land while this test runs is the one the test triggers.
+	serveB := func(t *testing.T, conn net.Conn) {
+		defer conn.Close()
+		time.Sleep(2 * time.Second)
+	}
+	addrA := startGillStreamServer(t, serveA)
+	addrB := startGillStreamServer(t, serveB)
+
+	svc, err := config.NewService(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AddStation(config.Station{
+		ID: "station-gill", Name: "Gill", Type: config.StationTypeGillASCII,
+		Enabled: true, Host: addrA,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	poster := &fakePoster{configured: true}
+	mgr := NewManager(ManagerConfig{ConfigService: svc, Poster: poster})
+	defer mgr.Stop()
+	mgr.SyncFromConfig()
+
+	var srcA *GillSource
+	deadline := time.Now().Add(5 * time.Second)
+	for srcA == nil {
+		mgr.mu.Lock()
+		srcA = mgr.gillSources["station-gill"]
+		mgr.mu.Unlock()
+		if srcA == nil && time.Now().After(deadline) {
+			t.Fatal("original source never registered")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Point the station at gateway B: the sync replaces the source.
+	if err := svc.UpdateStation("station-gill", func(st *config.Station) error {
+		st.Host = addrB
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mgr.SyncFromConfig()
+	mgr.mu.Lock()
+	srcB := mgr.gillSources["station-gill"]
+	mgr.mu.Unlock()
+	if srcB == nil || srcB == srcA {
+		t.Fatal("replacement source was not registered")
+	}
+
+	poster.mu.Lock()
+	before := len(poster.posts)
+	poster.mu.Unlock()
+
+	// A frame still in the old source's queue arrives after the replacement.
+	srcA.handle(context.Background(), []byte(freshGillBody()), time.Now())
+	time.Sleep(150 * time.Millisecond)
+
+	poster.mu.Lock()
+	after := len(poster.posts)
+	poster.mu.Unlock()
+	if after != before {
+		t.Fatalf("stale source delivered a frame after replacement: posts %d -> %d", before, after)
+	}
+	mgr.mu.Lock()
+	if last, ok := mgr.gillLastEmit["station-gill"]; ok {
+		t.Fatalf("stale source set the emit budget at %v; the replacement's first frame would be throttled", last)
+	}
+	mgr.mu.Unlock()
+
+	// The replacement's own delivery still works.
+	srcB.handle(context.Background(), []byte(freshGillBody()), time.Now())
+	waitGillPosts(t, poster, before+1)
+}

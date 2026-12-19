@@ -290,7 +290,10 @@ type GillSource struct {
 	// frameCh is a single-slot latest-wins queue between the read loop and
 	// the delivery worker, so a slow POST never blocks stream reads.
 	frameCh chan gillFrameMsg
-	handle  func(ctx context.Context, body []byte, receivedAt time.Time)
+	// handle is set by the caller after the source is registered in the
+	// manager, so it can be bound to the source instance; frames cannot
+	// reach it before Start.
+	handle func(ctx context.Context, body []byte, receivedAt time.Time)
 
 	// postCtx bounds the source's in-flight weather POSTs. It is parented on
 	// the manager's run context and canceled by Stop, so a removal that lands
@@ -555,9 +558,10 @@ func (m *Manager) syncGillSources(wanted map[string]config.Station) {
 		if _, running := m.gillSources[id]; running {
 			continue
 		}
-		src := newGillSource(m.runCtx, st, m.log, m.gillHandler(st), nil)
+		src := newGillSource(m.runCtx, st, m.log, nil, nil)
 		m.gillSources[id] = src
 		src.status = m.boundGillSourceStatus(st, src)
+		src.handle = m.gillHandler(st, src)
 		src.Start()
 		m.log.Info("gill stream dial started", "host", st.Host)
 	}
@@ -617,8 +621,20 @@ func (m *Manager) boundGillSourceStatus(st config.Station, src *GillSource) func
 // validates each frame, thins to the global emit ceiling, and forwards the
 // fresh one. The delivery worker passes the source's postCtx through so Stop
 // or a config-change removal can abort an in-flight POST.
-func (m *Manager) gillHandler(st config.Station) func(ctx context.Context, body []byte, receivedAt time.Time) {
+func (m *Manager) gillHandler(st config.Station, src *GillSource) func(ctx context.Context, body []byte, receivedAt time.Time) {
 	return func(ctx context.Context, body []byte, receivedAt time.Time) {
+		// A frame can sit in the source's queue across a config change that
+		// replaces the source. After the replacement the station belongs to
+		// the new source; the old frame would hit the replacement's emit
+		// budget, status, and POST path. Drop it, mirroring
+		// boundGillSourceStatus.
+		m.mu.Lock()
+		current := m.gillSources[st.ID]
+		m.mu.Unlock()
+		if current != src {
+			return
+		}
+
 		// Validate before consuming the emit budget so a rejected frame does
 		// not throttle the following good one.
 		obs, err := buildGillObservation(st, body, receivedAt)

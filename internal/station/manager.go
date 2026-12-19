@@ -64,7 +64,7 @@ type Manager struct {
 	mqttSources  map[string]*MQTTSource
 	mqttLastEmit map[string]time.Time // guarded by mu; paces MQTT at ≤1 Hz per station
 	gillSources  map[string]*GillSource
-	gillLastEmit map[string]time.Time // guarded by mu; paces Gill at ≤1 Hz per station
+	gillLastEmit map[string]time.Time // guarded by mu; paces Gill at ≤1 Hz per station, at dispatch time
 
 	// recentPayloads is an in-memory newest-first log for console (no disk).
 	recentMu       sync.Mutex

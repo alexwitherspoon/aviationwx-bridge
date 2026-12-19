@@ -581,3 +581,62 @@ func TestGillSourcePacesRedialsAfterDrop(t *testing.T) {
 		t.Fatalf("%d dials in 5 s; expected at least the initial dial and one redial", n)
 	}
 }
+
+// TestGillSourcePacesAtDispatchTime pins that the 1 Hz gate is enforced at
+// dispatch time, not receive time: frame one's post is delayed behind
+// another station's postMu hold, so two frames received 1 s apart would
+// dispatch back to back if the gate ran on the receive clock. The second
+// frame must be dropped; a frame a full interval after the post landed
+// must still go through.
+func TestGillSourcePacesAtDispatchTime(t *testing.T) {
+	serve := func(t *testing.T, conn net.Conn) {
+		defer conn.Close()
+		time.Sleep(5 * time.Second)
+	}
+	addr := startGillStreamServer(t, serve)
+	_, mgr, poster := gillTestStation(t, addr)
+	defer mgr.Stop()
+	mgr.SyncFromConfig()
+
+	var src *GillSource
+	deadline := time.Now().Add(5 * time.Second)
+	for src == nil {
+		mgr.mu.Lock()
+		src = mgr.gillSources["station-gill"]
+		mgr.mu.Unlock()
+		if src == nil && time.Now().After(deadline) {
+			t.Fatal("source never registered")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Another station's flush holds postMu for longer than the frame
+	// spacing: frame one's dispatch is delayed past frame two's receive.
+	held := make(chan struct{})
+	go func() {
+		mgr.postMu.Lock()
+		close(held)
+		time.Sleep(1200 * time.Millisecond)
+		mgr.postMu.Unlock()
+	}()
+	<-held
+
+	t0 := time.Now()
+	src.handle(context.Background(), []byte(freshGillBody()), t0)
+
+	// Frame two arrived 1 s after frame one: a receive-time gate passes
+	// it, but frame one's post only just landed.
+	src.handle(context.Background(), []byte(freshGillBody()), t0.Add(time.Second))
+
+	poster.mu.Lock()
+	n := len(poster.posts)
+	poster.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("2 frames 1 s apart with a delayed first dispatch: %d posts, want 1 (the second would land <1 s after the first)", n)
+	}
+
+	// A full interval after the post landed, the gate opens again.
+	time.Sleep(1050 * time.Millisecond)
+	src.handle(context.Background(), []byte(freshGillBody()), time.Now())
+	waitGillPosts(t, poster, 2)
+}

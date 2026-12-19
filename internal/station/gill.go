@@ -663,17 +663,27 @@ func (m *Manager) gillHandler(st config.Station, src *GillSource) func(ctx conte
 			return
 		}
 
-		// Thin to ≤1 Hz per station on the monotonic receive time; the wall
-		// clock can step backward on an NTP correction and would stall the gate.
+		// Thin to ≤1 Hz per station at dispatch time, on the wall clock:
+		// the core's minimum poll interval is about when POSTs arrive
+		// there, and a frame can sit behind another station's postMu hold
+		// between its receive and its dispatch. A receive-time gate passes
+		// two frames 1 s apart whose dispatches land back to back.
 		m.mu.Lock()
-		if last, ok := m.gillLastEmit[st.ID]; ok && receivedAt.Sub(last) < GlobalMinPollInterval {
-			m.mu.Unlock()
+		last := m.gillLastEmit[st.ID]
+		m.mu.Unlock()
+		if !last.IsZero() && time.Since(last) < GlobalMinPollInterval {
 			return
 		}
-		m.gillLastEmit[st.ID] = receivedAt
-		m.mu.Unlock()
 
 		m.deliverGillObservation(ctx, st, obs, receivedAt.UTC())
+
+		// Record after the post attempt: the next dispatch may not start
+		// until a full interval after this one finished, so the core never
+		// sees two POSTs for this station less than 1 s apart even when a
+		// postMu hold delayed this dispatch.
+		m.mu.Lock()
+		m.gillLastEmit[st.ID] = time.Now()
+		m.mu.Unlock()
 	}
 }
 

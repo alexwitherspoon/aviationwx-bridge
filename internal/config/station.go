@@ -261,9 +261,14 @@ func validateGillASCIISTation(st Station) error {
 	if !strings.Contains(host, ":") {
 		host += ":" + DefaultGillASCIIPort
 	}
-	_, portStr, err := net.SplitHostPort(host)
+	hostPart, portStr, err := net.SplitHostPort(host)
 	if err != nil {
 		return fmt.Errorf("host must be host:port (got %q)", st.Host)
+	}
+	// An empty host (":8023") dials localhost; reject it here, not at the
+	// gateway.
+	if hostPart == "" {
+		return fmt.Errorf("host is required (got %q)", st.Host)
 	}
 	if portStr == "" {
 		return fmt.Errorf("host missing port (got %q)", st.Host)

@@ -351,10 +351,16 @@ func TestValidateGillASCIISTation(t *testing.T) {
 	if err := ValidateStation(st); err == nil {
 		t.Fatal("expected host required error")
 	}
-	for _, bad := range []string{"192.168.1.80:", "192.168.1.80:abc", "192.168.1.80:0", "192.168.1.80:65536"} {
+	for _, bad := range []string{":8023", "192.168.1.80:", "192.168.1.80:abc", "192.168.1.80:0", "192.168.1.80:65536"} {
 		st.Host = bad
 		if err := ValidateStation(st); err == nil {
-			t.Fatalf("host %q: expected invalid port error", bad)
+			t.Fatalf("host %q: expected invalid error (an empty host dials localhost)", bad)
 		}
+	}
+
+	// An explicit IPv6 endpoint stays valid.
+	st.Host = "[::1]:8023"
+	if err := ValidateStation(st); err != nil {
+		t.Fatalf("host %q: expected valid, got %v", st.Host, err)
 	}
 }

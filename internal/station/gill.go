@@ -678,11 +678,16 @@ func (m *Manager) gillHandler(st config.Station, src *GillSource) func(ctx conte
 		m.deliverGillObservation(ctx, st, obs, receivedAt.UTC())
 
 		// Record after the post attempt: the next dispatch may not start
-		// until a full interval after this one finished, so the core never
-		// sees two POSTs for this station less than 1 s apart even when a
-		// postMu hold delayed this dispatch.
+		// until a full interval after this one finished, so a postMu hold
+		// that delayed this dispatch cannot pack two POSTs closer together
+		// than the core's minimum poll interval. The record is skipped if
+		// the source was replaced mid-POST: the sync already deleted the
+		// budget, and a record left by the replaced source would throttle
+		// the replacement's first frame for a POST that never completed.
 		m.mu.Lock()
-		m.gillLastEmit[st.ID] = time.Now()
+		if m.gillSources[st.ID] == src {
+			m.gillLastEmit[st.ID] = time.Now()
+		}
 		m.mu.Unlock()
 	}
 }

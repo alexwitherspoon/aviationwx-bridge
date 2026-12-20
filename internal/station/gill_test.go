@@ -308,7 +308,7 @@ func TestBuildGillObservation(t *testing.T) {
 	cfg := config.Station{ID: "station-gill", Type: config.StationTypeGillASCII}
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 
-	// A fresh frame: observed_at is the frame clock, raw is the frame body.
+	// A fresh frame: observed_at is the frame clock, raw carries the frame body.
 	fresh := "Q,180,000.06,133,000.21,2026-12-10T11:59:50,+05.0,0000"
 	obs, err := buildGillObservation(cfg, []byte(fresh), now)
 	if err != nil {

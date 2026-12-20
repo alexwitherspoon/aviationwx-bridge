@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alexwitherspoon/aviationwx-bridge/internal/bridgeapi"
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/config"
 )
 
@@ -639,4 +640,97 @@ func TestGillSourcePacesAtDispatchTime(t *testing.T) {
 	time.Sleep(1050 * time.Millisecond)
 	src.handle(context.Background(), []byte(freshGillBody()), time.Now())
 	waitGillPosts(t, poster, 2)
+}
+
+// gillSlowPoster is a fakePoster whose POST takes a visible, in-test
+// controlled amount of time, so a replacement can be forced to land inside
+// the POST's flight window.
+type gillSlowPoster struct {
+	fakePoster
+	inFlight atomic.Bool
+	delay    time.Duration
+}
+
+func (p *gillSlowPoster) PostWeather(ctx context.Context, req bridgeapi.WeatherRequest) error {
+	p.inFlight.Store(true)
+	time.Sleep(p.delay)
+	p.inFlight.Store(false)
+	return p.fakePoster.PostWeather(ctx, req)
+}
+
+// TestGillSourceReplacedMidPostDoesNotConsumeReplacementBudget pins that a
+// source whose POST is still in flight when a config change replaces it
+// does not record the emit budget: the record would land after the sync's
+// budget delete and throttle the replacement's first frame for a POST that
+// was aborted on its way to the core.
+func TestGillSourceReplacedMidPostDoesNotConsumeReplacementBudget(t *testing.T) {
+	// Gateway A delivers one frame on connect and holds the connection:
+	// the frame goes through the real read loop and delivery worker, so
+	// the source's Stop waits for its in-flight POST. Gateway B is silent.
+	serveA := func(t *testing.T, conn net.Conn) {
+		defer conn.Close()
+		writeGillFrame(t, conn, freshGillBody())
+		_, _ = conn.Read(make([]byte, 1))
+	}
+	serveB := func(t *testing.T, conn net.Conn) {
+		defer conn.Close()
+		time.Sleep(2 * time.Second)
+	}
+	addrA := startGillStreamServer(t, serveA)
+	addrB := startGillStreamServer(t, serveB)
+
+	svc, err := config.NewService(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AddStation(config.Station{
+		ID: "station-gill", Name: "Gill", Type: config.StationTypeGillASCII,
+		Enabled: true, Host: addrA,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	poster := &gillSlowPoster{delay: 400 * time.Millisecond}
+	poster.configured = true
+	mgr := NewManager(ManagerConfig{ConfigService: svc, Poster: poster})
+	defer mgr.Stop()
+	mgr.SyncFromConfig()
+
+	// Wait for the source's frame to be in flight at the poster.
+	deadline := time.Now().Add(5 * time.Second)
+	for !poster.inFlight.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("POST never started")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if err := svc.UpdateStation("station-gill", func(st *config.Station) error {
+		st.Host = addrB
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mgr.SyncFromConfig()
+	// Sync stops the old source, which waits for the in-flight handle to
+	// finish, so its record (if any) has already landed by now.
+	mgr.mu.Lock()
+	srcB := mgr.gillSources["station-gill"]
+	last, hasLast := mgr.gillLastEmit["station-gill"]
+	mgr.mu.Unlock()
+	if hasLast {
+		t.Fatalf("replaced source recorded the emit budget at %v; the replacement's first frame would be throttled for an aborted POST", last)
+	}
+	if srcB == nil {
+		t.Fatal("replacement source was not registered")
+	}
+
+	// The replacement's first frame posts without a stale budget in the way.
+	srcB.handle(context.Background(), []byte(freshGillBody()), time.Now())
+	time.Sleep(150 * time.Millisecond)
+	poster.mu.Lock()
+	n := len(poster.posts)
+	poster.mu.Unlock()
+	if n != 2 {
+		t.Fatalf("posts = %d, want 2 (the in-flight one plus the replacement's first frame)", n)
+	}
 }

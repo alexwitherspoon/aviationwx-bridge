@@ -164,6 +164,12 @@ func runSetWebPassword(args []string) int {
 	if gs.WebConsole == nil {
 		gs.WebConsole = &config.WebConsole{}
 	}
+	// Keep the web PUT and this recovery CLI in lockstep: a reset back to the shipped
+	// default would re-arm the forced-change gate, so reject it here too.
+	if strings.TrimSpace(args[0]) == "aviationwx" {
+		fmt.Fprintln(os.Stderr, "set-web-password: password must differ from the default")
+		return 1
+	}
 	h, err := bcrypt.GenerateFromPassword([]byte(args[0]), bcrypt.DefaultCost)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "set-web-password: %v\n", err)
@@ -1336,6 +1342,7 @@ func (b *Bridge) buildStatus() interface{} {
 	stations := b.configService.ListStations()
 	status["total_stations"] = len(stations)
 	status["first_run"] = len(cameras) == 0 && len(stations) == 0
+	status["console_password_default"] = b.configService.PasswordIsDefault()
 
 	if tag := readHostDataLabel("configured-image-tag.txt"); tag != "" {
 		status["configured_image_tag"] = tag

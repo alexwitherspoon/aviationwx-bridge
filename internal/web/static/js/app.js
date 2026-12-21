@@ -184,6 +184,10 @@ async function handleLoginSubmit(event) {
         setWebUsername(username);
         setWebPassword(password);
         hideLoginScreen();
+        // Gate now, before the first /api/status resolves: while status is null the
+        // gate keeps the app inert, so a stalled initial status cannot leave the
+        // console usable with the shipped credential. refreshStatus resolves it.
+        updateForcePasswordGate();
         setSignOutVisible(true);
         document.getElementById('loginPassword').value = '';
         if (loginResolve) {
@@ -242,6 +246,9 @@ async function fetchWithAuth(url, options = {}) {
     });
     if (response.status === 401) {
         clearWebAuth();
+        // The forced-password gate must not stay up over the login form on a
+        // session expiry; app inert is restored by showLoginScreen below.
+        hideForcePasswordScreen();
         showLoginScreen();
         showLoginError('Your session expired. Sign in again.');
     }
@@ -253,6 +260,112 @@ function logout() {
     // Reload to a clean unauthenticated state so no rendered data, previews, or
     // in-flight state survive on the tab.
     window.location.reload();
+}
+
+/** Build the web_console PUT payload for a password change. Shared by the settings
+ *  form and the forced first-use change so both stay in lockstep. */
+function buildWebConsolePayload(password) {
+    const wc = { ...((config && config.web_console) || {}) };
+    delete wc.username; // The password form must not rewrite the username.
+    if (!wc.port || wc.port <= 0) {
+        wc.port = DEFAULT_WEB_CONSOLE_PORT;
+    }
+    return { ...wc, enabled: true, password };
+}
+
+function showForcePasswordScreen() {
+    const app = document.getElementById('app');
+    if (app) app.setAttribute('inert', '');
+    const el = document.getElementById('forcePasswordScreen');
+    const wasHidden = !el || el.style.display !== 'flex';
+    if (el) el.style.display = 'flex';
+    setSignOutVisible(false);
+    // Focus only on the transition from hidden, so repeated status refreshes
+    // while the gate is open do not steal focus from the operator.
+    if (wasHidden) {
+        const pw = document.getElementById('forcePassword');
+        if (pw) pw.focus();
+    }
+}
+
+function hideForcePasswordScreen() {
+    const app = document.getElementById('app');
+    if (app) app.removeAttribute('inert');
+    const el = document.getElementById('forcePasswordScreen');
+    if (el) el.style.display = 'none';
+}
+
+function showForcePasswordError(message) {
+    const el = document.getElementById('forcePasswordError');
+    if (!el) return;
+    el.textContent = message;
+    el.style.display = 'block';
+}
+
+/** Show the forced password-change screen while the default credentials are in use.
+ *  Until a status check confirms the password is not the default, keep the console
+ *  gated: a status timeout right after login must not leave the console usable with
+ *  the shipped credential. Never touches the gate while the login form is up. */
+function updateForcePasswordGate() {
+    const login = document.getElementById('loginScreen');
+    const loginVisible = login && login.style.display === 'flex';
+    const decision = window.gateDecision({ loginVisible, status });
+    // 'none' leaves the gate and app inert alone: the login overlay already keeps
+    // the app inert, and stacking the gate over it would cover the sign-in form.
+    window.applyGateDecision(decision, {
+        showGate: showForcePasswordScreen,
+        hideGate: hideForcePasswordScreen,
+    });
+}
+
+async function saveForcedPassword(event) {
+    event.preventDefault();
+    // Keep the entered bytes as the password so it matches what the operator signs
+    // in with (the login form does not trim); validate against the trimmed value so
+    // the default or a whitespace-only value is still rejected.
+    const password = document.getElementById('forcePassword').value;
+    const confirm = document.getElementById('forcePasswordConfirm').value;
+    if (!password.trim() || !confirm.trim()) {
+        showForcePasswordError('Enter and confirm a new password');
+        return;
+    }
+    if (password !== confirm) {
+        showForcePasswordError('Passwords do not match');
+        return;
+    }
+    if (password.trim() === 'aviationwx') {
+        showForcePasswordError('Choose a password other than the default');
+        return;
+    }
+    if (!config) {
+        await loadConfig();
+    }
+    if (!config) {
+        showForcePasswordError('Unable to load settings. Refresh the page and try again.');
+        return;
+    }
+    try {
+        await api('/config', {
+            method: 'PUT',
+            body: JSON.stringify({ web_console: buildWebConsolePayload(password) }),
+        });
+        document.getElementById('forcePassword').value = '';
+        document.getElementById('forcePasswordConfirm').value = '';
+        // The old in-memory credentials no longer authenticate, so sign out and
+        // let the operator back in with the new password.
+        showNotification('Password updated. Sign in with the new password.', 'success');
+        logout();
+        return;
+    } catch (err) {
+        showForcePasswordError('Failed to save: ' + (err.message || err));
+    }
+}
+
+function initForcePasswordForm() {
+    const form = document.getElementById('forcePasswordForm');
+    if (form) {
+        form.addEventListener('submit', saveForcedPassword);
+    }
 }
 
 /** Object URLs for camera preview <img> tags (Authorization cannot be sent on img src). */
@@ -332,6 +445,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     setupNavigation();
     populateTimezones();
     initLoginForm();
+    initForcePasswordForm();
     initSignOut();
     await ensureAuth();
     await refreshStatus();
@@ -434,6 +548,7 @@ async function refreshStatus() {
     try {
         status = await api('/status');
         updateStatusDisplay();
+        updateForcePasswordGate();
         const dot = document.getElementById('statusDot');
         dot.classList.remove('error');
         dot.classList.add('connected');
@@ -447,6 +562,9 @@ async function refreshStatus() {
         dot.classList.remove('connected');
         dot.classList.add('error');
         document.getElementById('statusText').textContent = 'Disconnected';
+        // Without a status we cannot confirm the password is not the default, so
+        // keep the console gated until a later refresh resolves it.
+        updateForcePasswordGate();
         return false;
     }
 }
@@ -2308,8 +2426,10 @@ async function testUpload() {
 
 // Settings
 async function saveWebSettings() {
+    // Keep the entered bytes as the password so it matches what the operator signs
+    // in with (the login form does not trim); reject an empty trimmed value.
     const password = document.getElementById('webPassword').value;
-    if (!password) {
+    if (!password.trim()) {
         alert('Please enter a password');
         return;
     }
@@ -2324,20 +2444,9 @@ async function saveWebSettings() {
 
     try {
         // Handler replaces web_console wholesale; merge with GET snapshot so listen port is not cleared.
-        const wc = { ...((config && config.web_console) || {}) };
-        delete wc.username; // The password form must not rewrite the username.
-        if (!wc.port || wc.port <= 0) {
-            wc.port = DEFAULT_WEB_CONSOLE_PORT;
-        }
         await api('/config', {
             method: 'PUT',
-            body: JSON.stringify({
-                web_console: {
-                    ...wc,
-                    enabled: true,
-                    password: password,
-                },
-            }),
+            body: JSON.stringify({ web_console: buildWebConsolePayload(password) }),
         });
         document.getElementById('webPassword').value = '';
         webConsoleDirty = false;

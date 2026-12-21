@@ -442,6 +442,14 @@ func (s *Service) VerifyWebCredentials(username, password string) bool {
 	return webPasswordMatches(s.global.WebConsole, password)
 }
 
+// PasswordIsDefault reports whether the console password is still the shipped default
+// ("aviationwx"), so the console can force the operator to change it on first use.
+func (s *Service) PasswordIsDefault() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return webPasswordMatches(s.global.WebConsole, "aviationwx")
+}
+
 // GetWebPort returns the web console port
 func (s *Service) GetWebPort() int {
 	s.mu.RLock()

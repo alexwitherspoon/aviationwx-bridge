@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sudo aviationwx set-web-password`.
 - **Security**: Failed console logins are throttled per source IP to bound brute force
   on low-power devices.
+- **Security**: The console now requires a password change on first use. The documented
+  default (`admin` / `aviationwx`) stays reachable so a fresh install is usable, but
+  once signed in with it the operator must set a real password before the console is
+  usable; the default can no longer be re-set as the password. (#224)
 
 ## [2.14.1] - 2026-12-17
 

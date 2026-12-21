@@ -362,6 +362,55 @@ func TestConfigPutWebConsoleWithoutPasswordPreservesPassword(t *testing.T) {
 	}
 }
 
+func TestConfigPutWebConsoleRejectsDefaultPassword(t *testing.T) {
+	server := testServerWithAuth(t, ServerConfig{})
+	user := server.configService.GetWebUsername()
+	pass := server.configService.GetWebPassword()
+
+	for _, tc := range []struct{ name, body string }{
+		{"exact default", `{"web_console":{"enabled":true,"password":"aviationwx"}}`},
+		{"default with whitespace", `{"web_console":{"enabled":true,"password":" aviationwx "}}`},
+		{"whitespace only", `{"web_console":{"enabled":true,"password":"   "}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPut, "/api/config", bytes.NewBufferString(tc.body))
+			req.SetBasicAuth(user, pass)
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			server.GetMux().ServeHTTP(w, req)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("PUT status = %d body=%s, want 400", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestConfigPutWebConsolePreservesPasswordBytes(t *testing.T) {
+	server := testServerWithAuth(t, ServerConfig{})
+	user := server.configService.GetWebUsername()
+	pass := server.configService.GetWebPassword()
+
+	// A password with surrounding whitespace must round-trip: it is stored with the
+	// exact entered bytes so the operator can sign in with the same value, matching
+	// the untrimmed login form.
+	want := "  pass word  "
+	body := `{"web_console":{"enabled":true,"password":"  pass word  "}}`
+	req := httptest.NewRequest(http.MethodPut, "/api/config", bytes.NewBufferString(body))
+	req.SetBasicAuth(user, pass)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	server.GetMux().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT status = %d body=%s, want 200", w.Code, w.Body.String())
+	}
+	if !server.configService.VerifyWebCredentials(user, want) {
+		t.Fatal("sign-in with the exact entered password should succeed")
+	}
+	if server.configService.VerifyWebCredentials(user, strings.TrimSpace(want)) {
+		t.Fatal("the trimmed value must not authenticate; the raw bytes are the password")
+	}
+}
+
 func TestConfigPutWebConsoleRejectsColonInUsername(t *testing.T) {
 	server := testServerWithAuth(t, ServerConfig{})
 	user := server.configService.GetWebUsername()

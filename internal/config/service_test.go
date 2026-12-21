@@ -640,6 +640,44 @@ func TestVerifyWebCredentials(t *testing.T) {
 	})
 }
 
+func TestPasswordIsDefault(t *testing.T) {
+	tmpDir := t.TempDir()
+	svc, _ := NewService(tmpDir)
+
+	// A fresh install seeds the hashed default, so the password is the default.
+	if !svc.PasswordIsDefault() {
+		t.Error("fresh install should report the default password")
+	}
+
+	// A changed password (hash) is no longer the default.
+	h, _ := bcrypt.GenerateFromPassword([]byte("newsecret"), bcrypt.MinCost)
+	svc.UpdateGlobal(func(g *GlobalSettings) error {
+		g.WebConsole.PasswordHash = string(h)
+		g.WebConsole.Password = ""
+		return nil
+	})
+	if svc.PasswordIsDefault() {
+		t.Error("a changed password should not report the default")
+	}
+
+	// A legacy plaintext default still reports default; a legacy changed one does not.
+	svc.UpdateGlobal(func(g *GlobalSettings) error {
+		g.WebConsole.PasswordHash = ""
+		g.WebConsole.Password = "aviationwx"
+		return nil
+	})
+	if !svc.PasswordIsDefault() {
+		t.Error("legacy default plaintext should report the default")
+	}
+	svc.UpdateGlobal(func(g *GlobalSettings) error {
+		g.WebConsole.Password = "newsecret"
+		return nil
+	})
+	if svc.PasswordIsDefault() {
+		t.Error("legacy changed password should not report the default")
+	}
+}
+
 func TestWebPasswordSet(t *testing.T) {
 	tmpDir := t.TempDir()
 	svc, _ := NewService(tmpDir)

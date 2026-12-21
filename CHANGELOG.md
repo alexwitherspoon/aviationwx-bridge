@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   once signed in with it the operator must set a real password before the console is
   usable; the default can no longer be re-set as the password. (#224)
 
+### Fixed
+- **Web console**: A failed `/api/config` load is no longer silent. The dashboard now
+  shows a dismissible error banner when the config cannot be loaded, so the operator
+  knows the settings forms may be showing default or stale values. (#217)
+
 ## [2.14.1] - 2026-12-17
 
 ### Fixed

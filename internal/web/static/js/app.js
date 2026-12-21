@@ -310,13 +310,12 @@ function updateForcePasswordGate() {
     const login = document.getElementById('loginScreen');
     const loginVisible = login && login.style.display === 'flex';
     const decision = window.gateDecision({ loginVisible, status });
-    if (decision === 'show') {
-        showForcePasswordScreen();
-    } else if (decision === 'hide') {
-        hideForcePasswordScreen();
-    }
     // 'none' leaves the gate and app inert alone: the login overlay already keeps
     // the app inert, and stacking the gate over it would cover the sign-in form.
+    window.applyGateDecision(decision, {
+        showGate: showForcePasswordScreen,
+        hideGate: hideForcePasswordScreen,
+    });
 }
 
 async function saveForcedPassword(event) {

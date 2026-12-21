@@ -21,3 +21,18 @@ export function gateDecision({ loginVisible, status }) {
     }
     return 'hide';
 }
+
+/**
+ * Apply a gate decision to the console UI. 'show' brings up the forced password
+ * screen (which also makes the app inert); 'hide' clears it. 'none' touches
+ * neither: the login overlay already blocks interaction and keeps the app inert,
+ * and stacking the gate over it would cover the sign-in form.
+ */
+export function applyGateDecision(decision, ui) {
+    if (decision === 'show') {
+        ui.showGate();
+    } else if (decision === 'hide') {
+        ui.hideGate();
+    }
+    return decision;
+}

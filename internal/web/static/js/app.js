@@ -5,6 +5,8 @@
 
 // State
 let config = null;
+/** True when the most recent /api/config load failed; drives the error banner. */
+let configLoadFailed = false;
 let status = null;
 let previousCameraIds = null;
 let cameras = [];
@@ -573,6 +575,10 @@ async function refreshStatus() {
 async function loadConfig() {
     try {
         config = await api('/config');
+        configLoadFailed = false;
+        // A successful load ends the failure; reset the dismiss so a later
+        // failure shows the banner again.
+        setConfigFailureDismissed(false);
         // Hydrate sections independently so one dirty form does not block others.
         if (!timezoneDirty && !webConsoleDirty && !uploadSettingsDirty) {
             loadGlobalSettings();
@@ -583,6 +589,8 @@ async function loadConfig() {
         renderConfigBanners();
     } catch (err) {
         console.error('Failed to load config:', err);
+        configLoadFailed = true;
+        renderConfigBanners();
     }
 }
 
@@ -2857,6 +2865,7 @@ async function saveGlobalSettings() {
 
 // Setup Wizard + incomplete-config banners
 const SETUP_DISMISSED_KEY = 'aviationwx_setup_dismissed';
+const CONFIG_FAILURE_DISMISSED_KEY = 'aviationwx_config_failure_dismissed';
 let wizardStep = 'timezone';
 
 function setupDismissed() {
@@ -2891,24 +2900,64 @@ function dismissSetupBanner() {
     updateSetupBanner();
 }
 
+function configFailureDismissed() {
+    try {
+        return sessionStorage.getItem(CONFIG_FAILURE_DISMISSED_KEY) === '1';
+    } catch {
+        return false;
+    }
+}
+
+function setConfigFailureDismissed(v) {
+    try {
+        if (v) {
+            sessionStorage.setItem(CONFIG_FAILURE_DISMISSED_KEY, '1');
+        } else {
+            sessionStorage.removeItem(CONFIG_FAILURE_DISMISSED_KEY);
+        }
+    } catch {
+        // ignore
+    }
+}
+
+function dismissConfigFailureBanner() {
+    setConfigFailureDismissed(true);
+    renderConfigBanners();
+}
+
 function renderConfigBanners() {
     const host = document.getElementById('configBanners');
     if (!host) return;
-    const select = window.selectConfigBanners;
-    if (typeof select !== 'function') {
-        host.innerHTML = '';
-        return;
-    }
-    const banners = select({ config, status, cameras, stations }) || [];
-    host.innerHTML = banners.map((b) => {
-        const tone = b.tone === 'strong' ? 'banner-strong' : (b.tone === 'soft' ? 'banner-soft' : 'banner-info');
-        return `<div class="banner ${tone}" data-banner-id="${escapeHtml(b.id)}">
+    const parts = [];
+    // A failed /api/config load is an operational error, not an incomplete-config
+    // state, so it renders ahead of the setup banners and never routes through
+    // selectConfigBanners. It also renders when that selector is unavailable.
+    const failure = window.configLoadFailureBanner
+        ? window.configLoadFailureBanner({ configLoadFailed, dismissed: configFailureDismissed() })
+        : null;
+    if (failure) {
+        parts.push(`<div class="banner banner-error" data-banner-id="${escapeHtml(failure.id)}">
             <div class="banner-content">
-                <h3>${escapeHtml(b.title)}</h3>
-                <p>${escapeHtml(b.body)}</p>
+                <h3>${escapeHtml(failure.title)}</h3>
+                <p>${escapeHtml(failure.body)}</p>
+                <button type="button" class="btn btn-secondary" onclick="dismissConfigFailureBanner()">Dismiss</button>
             </div>
-        </div>`;
-    }).join('');
+        </div>`);
+    }
+    const select = window.selectConfigBanners;
+    if (typeof select === 'function') {
+        const banners = select({ config, status, cameras, stations }) || [];
+        for (const b of banners) {
+            const tone = b.tone === 'strong' ? 'banner-strong' : (b.tone === 'soft' ? 'banner-soft' : 'banner-info');
+            parts.push(`<div class="banner ${tone}" data-banner-id="${escapeHtml(b.id)}">
+                <div class="banner-content">
+                    <h3>${escapeHtml(b.title)}</h3>
+                    <p>${escapeHtml(b.body)}</p>
+                </div>
+            </div>`);
+        }
+    }
+    host.innerHTML = parts.join('');
 }
 
 function wizardFooter(primaryLabel, primaryFn, { showSkip = false, skipFn = null, showBack = false, backFn = null } = {}) {

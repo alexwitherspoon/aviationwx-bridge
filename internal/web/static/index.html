@@ -526,6 +526,7 @@
         import { shouldSkipSettingsHydrate, shouldWarnBeforePageLeave } from '/js/settings-draft.js';
         import { formatObservationAge, formatRawPayload, consumeSSEBuffer, discoverHostValue } from '/js/weather-display.js';
         import { selectConfigBanners, firstIncompleteWizardStep, isFirstRunSetup } from '/js/setup-guidance.js';
+        import { configLoadFailureBanner } from '/js/config-failure.js';
         import {
             canApplyUpdateFromUI,
             updateBannerLabel,
@@ -553,6 +554,7 @@
         window.selectConfigBanners = selectConfigBanners;
         window.firstIncompleteWizardStep = firstIncompleteWizardStep;
         window.isFirstRunSetup = isFirstRunSetup;
+        window.configLoadFailureBanner = configLoadFailureBanner;
         window.canApplyUpdateFromUI = canApplyUpdateFromUI;
         window.updateBannerLabel = updateBannerLabel;
         window.manualUpdateConfirmMessage = manualUpdateConfirmMessage;

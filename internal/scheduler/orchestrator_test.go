@@ -27,7 +27,6 @@ func TestOrchestrator_AddCamera(t *testing.T) {
 	camConfig := CameraConfig{
 		ID:         "test-cam",
 		RemotePath: "test/path",
-		Enabled:    true,
 	}
 	uploader := &mockUploader{}
 
@@ -75,7 +74,7 @@ func TestOrchestrator_AddMultipleCameras(t *testing.T) {
 	// Add first camera
 	cam1 := &mockCamera{id: "cam1", camType: "http"}
 	uploader1 := &mockUploader{}
-	err = orch.AddCamera(cam1, CameraConfig{ID: "cam1", Enabled: true}, 60, uploader1, nil)
+	err = orch.AddCamera(cam1, CameraConfig{ID: "cam1"}, 60, uploader1, nil)
 	if err != nil {
 		t.Errorf("AddCamera(cam1) error = %v", err)
 	}
@@ -83,7 +82,7 @@ func TestOrchestrator_AddMultipleCameras(t *testing.T) {
 	// Add second camera with different uploader
 	cam2 := &mockCamera{id: "cam2", camType: "rtsp"}
 	uploader2 := &mockUploader{}
-	err = orch.AddCamera(cam2, CameraConfig{ID: "cam2", Enabled: true}, 120, uploader2, nil)
+	err = orch.AddCamera(cam2, CameraConfig{ID: "cam2"}, 120, uploader2, nil)
 	if err != nil {
 		t.Errorf("AddCamera(cam2) error = %v", err)
 	}
@@ -128,8 +127,8 @@ func TestOrchestrator_RemoveCamera(t *testing.T) {
 	cam2 := &mockCamera{id: "cam2", camType: "http"}
 	uploader := &mockUploader{}
 
-	orch.AddCamera(cam1, CameraConfig{ID: "cam1", Enabled: true}, 60, uploader, nil)
-	orch.AddCamera(cam2, CameraConfig{ID: "cam2", Enabled: true}, 60, uploader, nil)
+	orch.AddCamera(cam1, CameraConfig{ID: "cam1"}, 60, uploader, nil)
+	orch.AddCamera(cam2, CameraConfig{ID: "cam2"}, 60, uploader, nil)
 
 	// Verify both cameras exist
 	if len(orch.captureWorkers) != 2 {
@@ -207,7 +206,7 @@ func TestOrchestrator_Start(t *testing.T) {
 	// Add a camera
 	cam := &mockCamera{id: "test-cam", camType: "http"}
 	uploader := &mockUploader{}
-	orch.AddCamera(cam, CameraConfig{ID: "test-cam", Enabled: true}, 60, uploader, nil)
+	orch.AddCamera(cam, CameraConfig{ID: "test-cam"}, 60, uploader, nil)
 
 	// Start orchestrator
 	err = orch.Start()
@@ -246,7 +245,7 @@ func TestOrchestrator_Stop(t *testing.T) {
 	// Add and start
 	cam := &mockCamera{id: "test-cam", camType: "http"}
 	uploader := &mockUploader{}
-	orch.AddCamera(cam, CameraConfig{ID: "test-cam", Enabled: true}, 60, uploader, nil)
+	orch.AddCamera(cam, CameraConfig{ID: "test-cam"}, 60, uploader, nil)
 	orch.Start()
 
 	time.Sleep(50 * time.Millisecond)
@@ -287,8 +286,8 @@ func TestOrchestrator_GetStatus(t *testing.T) {
 	cam2 := &mockCamera{id: "cam2", camType: "rtsp"}
 	uploader := &mockUploader{}
 
-	orch.AddCamera(cam1, CameraConfig{ID: "cam1", Enabled: true}, 60, uploader, nil)
-	orch.AddCamera(cam2, CameraConfig{ID: "cam2", Enabled: true}, 120, uploader, nil)
+	orch.AddCamera(cam1, CameraConfig{ID: "cam1"}, 60, uploader, nil)
+	orch.AddCamera(cam2, CameraConfig{ID: "cam2"}, 120, uploader, nil)
 	orch.Start()
 
 	time.Sleep(50 * time.Millisecond)
@@ -378,7 +377,7 @@ func TestOrchestrator_WithOnCaptureCallback(t *testing.T) {
 	}
 	uploader := &mockUploader{}
 
-	err = orch.AddCamera(cam, CameraConfig{ID: "test-cam", Enabled: true}, 60, uploader, callback)
+	err = orch.AddCamera(cam, CameraConfig{ID: "test-cam"}, 60, uploader, callback)
 	if err != nil {
 		t.Errorf("AddCamera() error = %v", err)
 	}
@@ -411,4 +410,49 @@ func TestCameraStatus_LastErrorJSONShape(t *testing.T) {
 	if lastErr["Message"] != "connection refused" {
 		t.Fatalf("Message=%v, want connection refused", lastErr["Message"])
 	}
+}
+
+// A bridge that started with zero cameras already ran the orchestrator
+// level Start(); a camera added later must still get a running upload
+// worker, or its images queue forever (no coordinator, no uploads, no
+// probes).
+func TestOrchestrator_HotAddStartsUploadWorker(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "test-orch-hotadd-*")
+	if err != nil {
+		t.Fatalf("Failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	config := DefaultOrchestratorConfig()
+	config.QueueBasePath = tmpDir
+	orch, err := NewOrchestrator(config)
+	if err != nil {
+		t.Fatalf("NewOrchestrator() error = %v", err)
+	}
+	defer orch.Stop()
+
+	if err := orch.Start(); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	if orch.uploadWorker != nil {
+		t.Fatal("upload worker exists before any camera was added")
+	}
+
+	cam := &mockCamera{id: "test-cam", camType: "http"}
+	if err := orch.AddCamera(cam, CameraConfig{ID: "test-cam", RemotePath: "test/path"}, 60, &mockUploader{}, nil); err != nil {
+		t.Fatalf("AddCamera() error = %v", err)
+	}
+
+	// run() creates workChan; poll briefly instead of a fixed sleep.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		orch.uploadWorker.poolMu.Lock()
+		started := orch.uploadWorker.workChan != nil
+		orch.uploadWorker.poolMu.Unlock()
+		if started {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("hot-added upload worker was never started (workChan nil)")
 }

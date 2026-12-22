@@ -1664,6 +1664,21 @@ function updateCameraList() {
     startSmoothImageRefresh();
 }
 
+// Maps the stable upload failure classes from the bridge upload worker to
+// labels that steer an operator toward the fix.
+function uploadClassLabel(cls) {
+    switch (cls) {
+        case 'host_key_mismatch':
+            return 'Host key mismatch (check upload roster)';
+        case 'auth_failed':
+            return 'Auth failed (check upload credentials)';
+        case 'timeout':
+            return 'Upload timeout';
+        default:
+            return 'Upload failure';
+    }
+}
+
 function buildCameraCardDetails(cam) {
     let captureStatusText = '';
     if (cam.worker_running && status && status.orchestrator) {
@@ -1683,8 +1698,49 @@ function buildCameraCardDetails(cam) {
     if (status?.orchestrator?.upload_stats?.currently_uploading) {
         uploadStatusText = '<span class="status-active">🔴 Uploading</span>';
     }
+    let uploadAttemptText = '';
+    const attemptAge = timeAgo(cam.worker_last_upload_attempt);
+    if (attemptAge) {
+        uploadAttemptText = `
+            <div class="detail-row">
+                <span class="label">Last Upload Attempt</span>
+                <span class="value">${attemptAge}</span>
+            </div>
+        `;
+    }
     let uploadFailureText = '';
-    if (status?.orchestrator?.upload_stats) {
+    if (cam.worker_last_upload_failure_class) {
+        // Per-camera upload state from the worker: the class steers the
+        // operator, the reason carries the host-specific detail. The age
+        // is the timestamped-history framing: the worker keeps
+        // last-failure state on purpose, so a recovered pipeline shows
+        // when the failure was, not that it is happening now.
+        const perCamReason = cam.worker_last_upload_failure_reason || '';
+        const perCamFailures = status?.orchestrator?.upload_stats?.per_camera_failures?.[cam.id] || 0;
+        const perCamAge = timeAgo(cam.worker_last_upload_failure);
+        uploadFailureText = `
+            <div class="detail-row error">
+                <span class="label">Last Upload Failure</span>
+                <span class="value">${escapeHtml(uploadClassLabel(cam.worker_last_upload_failure_class))}${perCamAge ? ' \u00b7 ' + perCamAge : ''}</span>
+            </div>
+        `;
+        if (perCamFailures > 0) {
+            uploadFailureText += `
+                <div class="detail-row error">
+                    <span class="label">Consecutive Failures</span>
+                    <span class="value">${perCamFailures}</span>
+                </div>
+            `;
+        }
+        if (perCamReason) {
+            uploadFailureText += `
+                <div class="detail-row error">
+                    <span class="label">Last Error</span>
+                    <span class="value">${escapeHtml(perCamReason.substring(0, 50))}</span>
+                </div>
+            `;
+        }
+    } else if (status?.orchestrator?.upload_stats) {
         const failures = status.orchestrator.upload_stats.per_camera_failures?.[cam.id] || 0;
         const lastReason = status.orchestrator.upload_stats.last_failure_reason;
         if (failures > 0) {
@@ -1769,6 +1825,7 @@ function buildCameraCardDetails(cam) {
             <span class="value">${escapeHtml(cam.upload?.host || 'upload.aviationwx.org')}</span>
         </div>
         ${captureErrorText}
+        ${uploadAttemptText}
         ${uploadFailureText}
         <div class="queue-health">
             <div class="queue-health-label">
@@ -1855,6 +1912,28 @@ function updateTimeDisplay() {
     
     // Header time display
     document.getElementById('timeDisplay').textContent = `UTC ${formatTime(now, 'UTC')}`;
+}
+
+// timeAgo renders an elapsed time in the most readable unit ("45s ago",
+// "12m ago", "3h ago", "2d ago"). Empty string for an unparseable value.
+function timeAgo(isoValue) {
+    const then = new Date(isoValue);
+    if (isNaN(then)) {
+        return '';
+    }
+    const seconds = Math.max(0, Math.floor((Date.now() - then) / 1000));
+    if (seconds < 60) {
+        return seconds + 's ago';
+    }
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) {
+        return minutes + 'm ago';
+    }
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) {
+        return hours + 'h ago';
+    }
+    return Math.floor(hours / 24) + 'd ago';
 }
 
 function formatTime(date, timezone) {

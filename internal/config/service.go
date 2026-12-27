@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/hardware"
 	"golang.org/x/crypto/bcrypt"
@@ -40,6 +41,11 @@ type Service struct {
 	global   *GlobalSettings
 	cameras  map[string]*Camera  // Key: camera ID
 	stations map[string]*Station // Key: station ID
+
+	// loadProblems records what the boot-time load found on disk: corrupt,
+	// quarantined, unreadable, or unwritable files. Fixed at boot; see
+	// ConfigProblems.
+	loadProblems []string
 
 	// Event listeners (called asynchronously)
 	listeners []func(event ConfigEvent)
@@ -85,39 +91,72 @@ func NewService(baseDir string) (*Service, error) {
 		return nil, fmt.Errorf("create stations directory: %w", err)
 	}
 
-	// Load existing config
-	if err := s.reload(); err != nil {
-		// If reload fails, use defaults
-		defaultSNTP := DefaultSNTP()
-		s.global = &GlobalSettings{
-			Version:               2,
-			Timezone:              "UTC",
-			UpdateChannel:         "latest",
-			MaxConcurrentUploads:  2,
-			MaxConcurrentCaptures: 0, // omitted on disk (omitempty); profile each boot via EffectiveMaxConcurrentCaptures
-			TimeoutConnectSeconds: 60,
-			TimeoutUploadSeconds:  300,
-			SNTP:                  &defaultSNTP,
-			WebConsole: &WebConsole{
-				Enabled:      true,
-				Port:         1229,
-				PasswordHash: defaultWebPasswordHash,
-			},
-		}
-		// Save defaults
+	// Load existing config. A load failure must never write anything over
+	// the config on disk: the bridge runs on in-memory defaults and reports
+	// the fault (issue #201).
+	var problems []string
+	fresh := s.loadGlobal(&problems)
+	if s.global == nil {
+		// Corrupt, empty, or unreadable global.json: factory defaults,
+		// in memory only.
+		s.global = factoryGlobalSettings()
+	}
+	s.loadCameras(&problems)
+	s.loadStations(&problems)
+	s.loadProblems = problems
+
+	if fresh {
+		// First boot: create global.json with defaults. There is no user
+		// data to protect here, and a config directory this broken cannot
+		// serve, so a failure is fatal like the directory creation above.
 		if err := s.saveGlobal(); err != nil {
-			return nil, fmt.Errorf("save default global config: %w", err)
+			return nil, fmt.Errorf("create default global config: %w", err)
 		}
-	} else if s.global.SNTP == nil {
-		// If SNTP wasn't configured, add defaults
+	}
+
+	// Report every config file the bridge user cannot write now, rather
+	// than letting the first console save discover it (issue #201).
+	writeProblems, globalWritable := checkConfigWritable(s.baseDir)
+	s.loadProblems = append(s.loadProblems, writeProblems...)
+
+	if s.global.SNTP == nil {
+		// If SNTP wasn't configured, add defaults and persist them. The
+		// persist is best-effort: an unwritable config is already reported
+		// by the write check above, and a bridge that can still serve beats
+		// one that exits in a boot loop.
 		defaultSNTP := DefaultSNTP()
 		s.global.SNTP = &defaultSNTP
-		if err := s.saveGlobal(); err != nil {
-			return nil, fmt.Errorf("save SNTP defaults: %w", err)
+		if globalWritable {
+			if err := s.saveGlobal(); err != nil {
+				s.loadProblems = append(s.loadProblems,
+					fmt.Sprintf("could not persist SNTP defaults: %v", err))
+			}
 		}
 	}
 
 	return s, nil
+}
+
+// factoryGlobalSettings returns the built-in defaults: UTC, the latest
+// channel, the default console credential, and default SNTP. Used for a
+// fresh install (written to disk) and for a load failure (memory only).
+func factoryGlobalSettings() *GlobalSettings {
+	defaultSNTP := DefaultSNTP()
+	return &GlobalSettings{
+		Version:               2,
+		Timezone:              "UTC",
+		UpdateChannel:         "latest",
+		MaxConcurrentUploads:  2,
+		MaxConcurrentCaptures: 0, // omitted on disk (omitempty); profile each boot via EffectiveMaxConcurrentCaptures
+		TimeoutConnectSeconds: 60,
+		TimeoutUploadSeconds:  300,
+		SNTP:                  &defaultSNTP,
+		WebConsole: &WebConsole{
+			Enabled:      true,
+			Port:         1229,
+			PasswordHash: defaultWebPasswordHash,
+		},
+	}
 }
 
 // EffectiveMaxConcurrentUploads returns the configured maximum concurrent uploads, or 2 if unset.
@@ -461,78 +500,205 @@ func (s *Service) GetWebPort() int {
 	return s.global.WebConsole.Port
 }
 
-// reload loads all config from disk
-func (s *Service) reload() error {
-	// Load global config
+// loadGlobal reads global.json. It returns true when the file does not
+// exist (a fresh install). A file that is unreadable, unparseable, or a
+// zero-value document is reported as a problem and leaves s.global nil so
+// the caller can fall back to in-memory defaults; it is never rewritten.
+func (s *Service) loadGlobal(problems *[]string) bool {
 	globalPath := filepath.Join(s.baseDir, "global.json")
 	data, err := os.ReadFile(globalPath)
 	if err != nil {
-		return fmt.Errorf("read global config: %w", err)
+		if os.IsNotExist(err) {
+			return true
+		}
+		*problems = append(*problems, fmt.Sprintf("global.json: %v", err))
+		return false
+	}
+
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(data, &doc); err != nil {
+		*problems = append(*problems, fmt.Sprintf("global.json: parse failed: %v", err))
+		return false
+	}
+	// A zero-value document ({} or null) parses into a struct full of zero
+	// values and would boot the bridge with the default credential and no
+	// API link. Reject it instead of loading it.
+	if len(doc) == 0 {
+		*problems = append(*problems, "global.json: zero-value config document; refusing to load it")
+		return false
 	}
 
 	var global GlobalSettings
 	if err := json.Unmarshal(data, &global); err != nil {
-		return fmt.Errorf("parse global config: %w", err)
+		*problems = append(*problems, fmt.Sprintf("global.json: parse failed: %v", err))
+		return false
 	}
 	s.global = &global
+	return false
+}
 
-	// Load all camera configs
+// loadCameras reads every camera file. A file whose bytes are present but
+// invalid is quarantined aside with its bytes preserved; a file that cannot
+// be read is reported and left in place. One bad file never drops the rest
+// of the tree (issue #201).
+func (s *Service) loadCameras(problems *[]string) {
 	camerasDir := filepath.Join(s.baseDir, "cameras")
 	entries, err := os.ReadDir(camerasDir)
 	if err != nil {
 		if !os.IsNotExist(err) {
-			return fmt.Errorf("read cameras directory: %w", err)
+			*problems = append(*problems, fmt.Sprintf("cameras/: %v", err))
 		}
-		// Missing cameras dir is fine; still load stations below.
-	} else {
+		// A missing cameras dir is fine; stations still load.
+		return
+	}
+
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
+			continue
+		}
+
+		camPath := filepath.Join(camerasDir, entry.Name())
+		data, err := os.ReadFile(camPath)
+		if err != nil {
+			// Unreadable, not invalid: the bytes may be fine and the file
+			// may not be ours to move. Report and skip.
+			*problems = append(*problems, fmt.Sprintf("camera file %s: %v", entry.Name(), err))
+			continue
+		}
+
+		var cam Camera
+		if err := json.Unmarshal(data, &cam); err != nil {
+			quarantineBadFile(problems, camerasDir, entry.Name(), err)
+			continue
+		}
+
+		// Normalize upload config for backward compatibility
+		NormalizeUploadConfig(cam.Upload)
+
+		if err := ValidateCameraID(cam.ID); err != nil {
+			quarantineBadFile(problems, camerasDir, entry.Name(), err)
+			continue
+		}
+		if _, err := CameraConfigPath(s.baseDir, cam.ID); err != nil {
+			quarantineBadFile(problems, camerasDir, entry.Name(), err)
+			continue
+		}
+
+		s.cameras[cam.ID] = &cam
+	}
+}
+
+// quarantineBadFile moves a config file whose bytes are readable but fail
+// parse or validation aside, preserving them under a .corrupt- name for
+// forensics, and records the problem. A failed rename (read-only directory)
+// is itself the problem: the file stays in place and is skipped.
+func quarantineBadFile(problems *[]string, dir, name string, cause error) {
+	stamp := time.Now().UTC().Format("20060102-150405")
+	dest := filepath.Join(dir, name+".corrupt-"+stamp)
+	if err := os.Rename(filepath.Join(dir, name), dest); err != nil {
+		*problems = append(*problems, fmt.Sprintf("%s: invalid (%v); quarantine failed: %v", name, cause, err))
+		return
+	}
+	*problems = append(*problems, fmt.Sprintf("%s: invalid (%v); quarantined as %s", name, cause, filepath.Base(dest)))
+}
+
+// ConfigProblems returns the boot-time config load problems: files that
+// were corrupt, quarantined, unreadable, or not writable, and any global
+// that could not be loaded. Empty when the config loaded clean. The list
+// is fixed at boot: a later console save does not clear it, because it
+// describes what this boot found on disk.
+func (s *Service) ConfigProblems() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return append([]string(nil), s.loadProblems...)
+}
+
+// probeFileWritable reports whether path can be opened for writing.
+func probeFileWritable(path string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+// probeDirWritable reports whether files can be created in dir, which is
+// what the atomic save path (temp file plus rename) needs.
+func probeDirWritable(dir string) error {
+	tmp, err := os.CreateTemp(dir, ".config-wprobe-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	return os.Remove(name)
+}
+
+// checkConfigWritable probes every config file and directory for write
+// access at boot. A file the bridge user cannot write is a loud problem
+// now, not a surprise at the first console save (issue #201). It also
+// reports whether global.json (or the config directory, when the file does
+// not exist yet) is writable, so best-effort boot saves can be skipped
+// instead of failing.
+func checkConfigWritable(baseDir string) ([]string, bool) {
+	return checkConfigWritableWith(baseDir, probeFileWritable, probeDirWritable)
+}
+
+func checkConfigWritableWith(baseDir string, fileProbe, dirProbe func(string) error) ([]string, bool) {
+	var problems []string
+
+	globalPath := filepath.Join(baseDir, "global.json")
+	globalWritable := true
+	if _, err := os.Stat(globalPath); err == nil {
+		if err := fileProbe(globalPath); err != nil {
+			problems = append(problems, fmt.Sprintf("global.json: not writable: %v", err))
+			globalWritable = false
+		}
+	} else if err := dirProbe(baseDir); err != nil {
+		problems = append(problems, fmt.Sprintf("config directory: not writable: %v", err))
+		globalWritable = false
+	}
+
+	for _, sub := range []string{"cameras", "stations"} {
+		dir := filepath.Join(baseDir, sub)
+		if err := dirProbe(dir); err != nil {
+			problems = append(problems, fmt.Sprintf("%s/: not writable: %v", sub, err))
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue // the load path already reported an unreadable directory
+		}
 		for _, entry := range entries {
 			if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
 				continue
 			}
-
-			camPath := filepath.Join(camerasDir, entry.Name())
-			data, err := os.ReadFile(camPath)
-			if err != nil {
-				return fmt.Errorf("read camera file %s: %w", entry.Name(), err)
+			if err := fileProbe(filepath.Join(dir, entry.Name())); err != nil {
+				problems = append(problems, fmt.Sprintf("%s/%s: not writable: %v", sub, entry.Name(), err))
 			}
-
-			var cam Camera
-			if err := json.Unmarshal(data, &cam); err != nil {
-				return fmt.Errorf("parse camera file %s: %w", entry.Name(), err)
-			}
-
-			// Normalize upload config for backward compatibility
-			NormalizeUploadConfig(cam.Upload)
-
-			if err := ValidateCameraID(cam.ID); err != nil {
-				return fmt.Errorf("camera file %s: %w", entry.Name(), err)
-			}
-			if _, err := CameraConfigPath(s.baseDir, cam.ID); err != nil {
-				return fmt.Errorf("camera file %s: %w", entry.Name(), err)
-			}
-
-			s.cameras[cam.ID] = &cam
 		}
 	}
 
-	if err := s.loadStationsLocked(); err != nil {
-		return err
-	}
-
-	return nil
+	return problems, globalWritable
 }
 
 // WriteFileAtomic writes data to path atomically: it writes to a same-directory temp
 // file, syncs it, then renames over the destination, so a failed or partial write can
 // never leave a truncated file at path (see CODE_STYLE.md "Atomic writes").
 func WriteFileAtomic(path string, data []byte) error {
+	return writeFileAtomicMode(path, data, 0600)
+}
+
+func writeFileAtomicMode(path string, data []byte, mode os.FileMode) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".config-*.tmp")
 	if err != nil {
 		return err
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName) // no-op once renamed
-	if err := tmp.Chmod(0600); err != nil {
+	if err := tmp.Chmod(mode); err != nil {
 		tmp.Close()
 		return err
 	}
@@ -611,7 +777,7 @@ func (s *Service) saveCameraFile(cam Camera) error {
 	}
 
 	// Write with proper permissions (0644 = rw-r--r--)
-	if err := os.WriteFile(path, data, 0644); err != nil {
+	if err := writeFileAtomicMode(path, data, 0644); err != nil {
 		return fmt.Errorf("write camera config: %w", err)
 	}
 

@@ -56,8 +56,8 @@ func TestUploadWorker_PerCameraUploaders(t *testing.T) {
 	}
 
 	// Add queues with different uploaders
-	config1 := CameraConfig{ID: "cam1", RemotePath: "test/cam1", Enabled: true}
-	config2 := CameraConfig{ID: "cam2", RemotePath: "test/cam2", Enabled: true}
+	config1 := CameraConfig{ID: "cam1", RemotePath: "test/cam1"}
+	config2 := CameraConfig{ID: "cam2", RemotePath: "test/cam2"}
 
 	worker.AddQueue("cam1", q1, config1, uploader1)
 	worker.AddQueue("cam2", q2, config2, uploader2)
@@ -106,7 +106,7 @@ func TestUploadWorker_AddQueue(t *testing.T) {
 		t.Fatalf("Failed to create queue: %v", err)
 	}
 
-	config := CameraConfig{ID: "test-cam", RemotePath: "test/path", Enabled: true}
+	config := CameraConfig{ID: "test-cam", RemotePath: "test/path"}
 	worker.AddQueue("test-cam", q, config, uploader)
 
 	// Verify queue was added
@@ -153,8 +153,8 @@ func TestUploadWorker_RemoveQueue(t *testing.T) {
 	q1, _ := queueMgr.CreateQueue("cam1", queue.DefaultQueueConfig())
 	q2, _ := queueMgr.CreateQueue("cam2", queue.DefaultQueueConfig())
 
-	config1 := CameraConfig{ID: "cam1", RemotePath: "test/cam1", Enabled: true}
-	config2 := CameraConfig{ID: "cam2", RemotePath: "test/cam2", Enabled: true}
+	config1 := CameraConfig{ID: "cam1", RemotePath: "test/cam1"}
+	config2 := CameraConfig{ID: "cam2", RemotePath: "test/cam2"}
 
 	worker.AddQueue("cam1", q1, config1, uploader)
 	worker.AddQueue("cam2", q2, config2, uploader)
@@ -370,7 +370,7 @@ func TestUploadWithRetry_PanicRecovery(t *testing.T) {
 		RetryDelay:         10 * time.Millisecond,
 		ConnectionInterval: time.Millisecond,
 	})
-	worker.AddQueue("panic-cam", q, CameraConfig{ID: "panic-cam", RemotePath: "test", Enabled: true}, &panicUploader{})
+	worker.AddQueue("panic-cam", q, CameraConfig{ID: "panic-cam", RemotePath: "test"}, &panicUploader{})
 
 	worker.Start()
 	defer worker.Stop()

@@ -5,6 +5,8 @@
 
 // State
 let config = null;
+/** True when the most recent /api/config load failed; drives the error banner. */
+let configLoadFailed = false;
 let status = null;
 let previousCameraIds = null;
 let cameras = [];
@@ -57,50 +59,185 @@ const TIMEZONES = [
 /** Default web console listen port (matches bridge default when unset on disk). */
 const DEFAULT_WEB_CONSOLE_PORT = 1229;
 
-const WEB_AUTH_STORAGE_KEY = 'aviationwx_web_password';
+// Console credentials live in memory only, so no credential is written to
+// sessionStorage or localStorage. A page reload requires signing in again.
+let webUsername = '';
+let webPassword = '';
+
+function getWebUsername() {
+    return webUsername;
+}
+
+function setWebUsername(username) {
+    webUsername = String(username);
+}
 
 function getWebPassword() {
-    return sessionStorage.getItem(WEB_AUTH_STORAGE_KEY) || '';
+    return webPassword;
 }
 
 function setWebPassword(password) {
-    sessionStorage.setItem(WEB_AUTH_STORAGE_KEY, String(password));
+    webPassword = String(password);
 }
 
-function clearWebPassword() {
-    sessionStorage.removeItem(WEB_AUTH_STORAGE_KEY);
+function clearWebAuth() {
+    webUsername = '';
+    webPassword = '';
+}
+
+function isAuthenticated() {
+    const check = window.isConsoleAuthenticated;
+    if (typeof check !== 'function') {
+        return Boolean(getWebUsername() && getWebPassword());
+    }
+    return check(getWebUsername(), getWebPassword());
 }
 
 function authHeaders() {
-    const password = getWebPassword();
-    if (!password) {
+    const build = window.buildBasicAuthHeaders;
+    if (typeof build !== 'function') {
         return {};
     }
-    const encode = window.encodeBasicAuthHeader;
-    if (!encode) {
-        return {};
-    }
-    return { Authorization: encode('admin', password) };
+    return build(getWebUsername(), getWebPassword(), window.encodeBasicAuthHeader);
 }
 
-async function promptForWebPassword() {
-    const entered = window.prompt('Web console password:', 'aviationwx');
-    if (entered === null) {
-        return false;
+function showLoginError(message) {
+    const el = document.getElementById('loginError');
+    if (!el) return;
+    el.textContent = message;
+    el.style.display = 'block';
+}
+
+function hideLoginError() {
+    const el = document.getElementById('loginError');
+    if (el) el.style.display = 'none';
+}
+
+function showLoginScreen() {
+    // Make the app inert so keyboard Tab cannot reach controls hidden behind the
+    // overlay, and move focus into the login form.
+    const app = document.getElementById('app');
+    if (app) app.setAttribute('inert', '');
+    const el = document.getElementById('loginScreen');
+    if (el) el.style.display = 'flex';
+    setSignOutVisible(false);
+    const username = document.getElementById('loginUsername');
+    if (username) username.focus();
+}
+
+function hideLoginScreen() {
+    const app = document.getElementById('app');
+    if (app) app.removeAttribute('inert');
+    const el = document.getElementById('loginScreen');
+    if (el) el.style.display = 'none';
+}
+
+function setSignOutVisible(visible) {
+    const el = document.getElementById('signOutLink');
+    if (el) el.style.display = visible ? 'inline' : 'none';
+}
+
+/** Probe the console auth with entered credentials. Returns the HTTP status (0 on network error). */
+async function probeAuthWith(username, password) {
+    try {
+        const encode = window.encodeBasicAuthHeader;
+        const headers = encode ? { Authorization: encode(username, password) } : {};
+        const res = await fetch('/api/status', {
+            credentials: 'same-origin',
+            headers,
+        });
+        return res.status;
+    } catch {
+        return 0;
     }
-    setWebPassword(entered);
-    return true;
+}
+
+let loginResolve = null;
+
+/** Show the login form and resolve only after a successful sign-in. */
+function showLoginAndWait() {
+    showLoginScreen();
+    hideLoginError();
+    return new Promise((resolve) => {
+        loginResolve = resolve;
+    });
+}
+
+let loginInFlight = false;
+
+async function handleLoginSubmit(event) {
+    event.preventDefault();
+    if (loginInFlight) return;
+    const username = document.getElementById('loginUsername').value.trim();
+    const password = document.getElementById('loginPassword').value;
+    if (!username || !password) {
+        showLoginError('Enter a username and password');
+        return;
+    }
+    loginInFlight = true;
+    hideLoginError();
+    const status = await probeAuthWith(username, password);
+    loginInFlight = false;
+    if (status !== 401 && status !== 429 && status > 0) {
+        // Any response other than 401 (or the auth throttle's 429) means the server
+        // accepted the credentials; a degraded status (e.g. 503) must not block
+        // console access. Persist only after the probe so a failed attempt leaves
+        // nothing behind.
+        setWebUsername(username);
+        setWebPassword(password);
+        hideLoginScreen();
+        // Gate now, before the first /api/status resolves: while status is null the
+        // gate keeps the app inert, so a stalled initial status cannot leave the
+        // console usable with the shipped credential. refreshStatus resolves it.
+        updateForcePasswordGate();
+        setSignOutVisible(true);
+        document.getElementById('loginPassword').value = '';
+        if (loginResolve) {
+            const resolve = loginResolve;
+            loginResolve = null;
+            resolve();
+        }
+        // If the app was already running (session-expiry re-login), leave it
+        // running; the gated polling resumes and refreshes the data.
+    } else if (status === 401) {
+        clearWebAuth();
+        showLoginError('Invalid username or password');
+    } else if (status === 429) {
+        clearWebAuth();
+        showLoginError('Too many failed login attempts. Wait a minute and try again.');
+    } else {
+        clearWebAuth();
+        showLoginError('Could not reach the console. Check the connection.');
+    }
+}
+
+function initLoginForm() {
+    const form = document.getElementById('loginForm');
+    if (form) {
+        form.addEventListener('submit', handleLoginSubmit);
+    }
+}
+
+function initSignOut() {
+    const el = document.getElementById('signOutLink');
+    if (el) {
+        el.addEventListener('click', (e) => {
+            e.preventDefault();
+            logout();
+        });
+    }
 }
 
 async function ensureAuth() {
-    if (getWebPassword()) {
+    if (getWebUsername() && getWebPassword()) {
+        setSignOutVisible(true);
         return;
     }
-    await promptForWebPassword();
+    await showLoginAndWait();
 }
 
-/** fetch with Basic Auth; on 401 clears cached password, re-prompts, and retries once. */
-async function fetchWithAuth(url, options = {}, retried = false) {
+/** fetch with Basic Auth; on 401 clears cached creds and shows the login form. */
+async function fetchWithAuth(url, options = {}) {
     const response = await fetch(url, {
         ...options,
         credentials: 'same-origin',
@@ -109,13 +246,128 @@ async function fetchWithAuth(url, options = {}, retried = false) {
             ...authHeaders(),
         },
     });
-    if (response.status === 401 && !retried) {
-        clearWebPassword();
-        if (await promptForWebPassword()) {
-            return fetchWithAuth(url, options, true);
-        }
+    if (response.status === 401) {
+        clearWebAuth();
+        // The forced-password gate must not stay up over the login form on a
+        // session expiry; app inert is restored by showLoginScreen below.
+        hideForcePasswordScreen();
+        showLoginScreen();
+        showLoginError('Your session expired. Sign in again.');
     }
     return response;
+}
+
+function logout() {
+    clearWebAuth();
+    // Reload to a clean unauthenticated state so no rendered data, previews, or
+    // in-flight state survive on the tab.
+    window.location.reload();
+}
+
+/** Build the web_console PUT payload for a password change. Shared by the settings
+ *  form and the forced first-use change so both stay in lockstep. */
+function buildWebConsolePayload(password) {
+    const wc = { ...((config && config.web_console) || {}) };
+    delete wc.username; // The password form must not rewrite the username.
+    if (!wc.port || wc.port <= 0) {
+        wc.port = DEFAULT_WEB_CONSOLE_PORT;
+    }
+    return { ...wc, enabled: true, password };
+}
+
+function showForcePasswordScreen() {
+    const app = document.getElementById('app');
+    if (app) app.setAttribute('inert', '');
+    const el = document.getElementById('forcePasswordScreen');
+    const wasHidden = !el || el.style.display !== 'flex';
+    if (el) el.style.display = 'flex';
+    setSignOutVisible(false);
+    // Focus only on the transition from hidden, so repeated status refreshes
+    // while the gate is open do not steal focus from the operator.
+    if (wasHidden) {
+        const pw = document.getElementById('forcePassword');
+        if (pw) pw.focus();
+    }
+}
+
+function hideForcePasswordScreen() {
+    const app = document.getElementById('app');
+    if (app) app.removeAttribute('inert');
+    const el = document.getElementById('forcePasswordScreen');
+    if (el) el.style.display = 'none';
+}
+
+function showForcePasswordError(message) {
+    const el = document.getElementById('forcePasswordError');
+    if (!el) return;
+    el.textContent = message;
+    el.style.display = 'block';
+}
+
+/** Show the forced password-change screen while the default credentials are in use.
+ *  Until a status check confirms the password is not the default, keep the console
+ *  gated: a status timeout right after login must not leave the console usable with
+ *  the shipped credential. Never touches the gate while the login form is up. */
+function updateForcePasswordGate() {
+    const login = document.getElementById('loginScreen');
+    const loginVisible = login && login.style.display === 'flex';
+    const decision = window.gateDecision({ loginVisible, status });
+    // 'none' leaves the gate and app inert alone: the login overlay already keeps
+    // the app inert, and stacking the gate over it would cover the sign-in form.
+    window.applyGateDecision(decision, {
+        showGate: showForcePasswordScreen,
+        hideGate: hideForcePasswordScreen,
+    });
+}
+
+async function saveForcedPassword(event) {
+    event.preventDefault();
+    // Keep the entered bytes as the password so it matches what the operator signs
+    // in with (the login form does not trim); validate against the trimmed value so
+    // the default or a whitespace-only value is still rejected.
+    const password = document.getElementById('forcePassword').value;
+    const confirm = document.getElementById('forcePasswordConfirm').value;
+    if (!password.trim() || !confirm.trim()) {
+        showForcePasswordError('Enter and confirm a new password');
+        return;
+    }
+    if (password !== confirm) {
+        showForcePasswordError('Passwords do not match');
+        return;
+    }
+    if (password.trim() === 'aviationwx') {
+        showForcePasswordError('Choose a password other than the default');
+        return;
+    }
+    if (!config) {
+        await loadConfig();
+    }
+    if (!config) {
+        showForcePasswordError('Unable to load settings. Refresh the page and try again.');
+        return;
+    }
+    try {
+        await api('/config', {
+            method: 'PUT',
+            body: JSON.stringify({ web_console: buildWebConsolePayload(password) }),
+        });
+        document.getElementById('forcePassword').value = '';
+        document.getElementById('forcePasswordConfirm').value = '';
+        // The old in-memory credentials no longer authenticate, so sign out and
+        // let the operator back in with the new password.
+        showNotification('Password updated. Sign in with the new password.', 'success');
+        logout();
+        return;
+    } catch (err) {
+        showForcePasswordError('Failed to save: ' + (err.message || err));
+    }
+}
+
+function initForcePasswordForm() {
+    const form = document.getElementById('forcePasswordForm');
+    if (form) {
+        form.addEventListener('submit', saveForcedPassword);
+    }
 }
 
 /** Object URLs for camera preview <img> tags (Authorization cannot be sent on img src). */
@@ -194,6 +446,9 @@ function hydratePreviewImages() {
 document.addEventListener('DOMContentLoaded', async () => {
     setupNavigation();
     populateTimezones();
+    initLoginForm();
+    initForcePasswordForm();
+    initSignOut();
     await ensureAuth();
     await refreshStatus();
     await loadConfig();
@@ -295,6 +550,7 @@ async function refreshStatus() {
     try {
         status = await api('/status');
         updateStatusDisplay();
+        updateForcePasswordGate();
         const dot = document.getElementById('statusDot');
         dot.classList.remove('error');
         dot.classList.add('connected');
@@ -308,6 +564,9 @@ async function refreshStatus() {
         dot.classList.remove('connected');
         dot.classList.add('error');
         document.getElementById('statusText').textContent = 'Disconnected';
+        // Without a status we cannot confirm the password is not the default, so
+        // keep the console gated until a later refresh resolves it.
+        updateForcePasswordGate();
         return false;
     }
 }
@@ -316,6 +575,10 @@ async function refreshStatus() {
 async function loadConfig() {
     try {
         config = await api('/config');
+        configLoadFailed = false;
+        // A successful load ends the failure; reset the dismiss so a later
+        // failure shows the banner again.
+        setConfigFailureDismissed(false);
         // Hydrate sections independently so one dirty form does not block others.
         if (!timezoneDirty && !webConsoleDirty && !uploadSettingsDirty) {
             loadGlobalSettings();
@@ -326,6 +589,8 @@ async function loadConfig() {
         renderConfigBanners();
     } catch (err) {
         console.error('Failed to load config:', err);
+        configLoadFailed = true;
+        renderConfigBanners();
     }
 }
 
@@ -1314,7 +1579,7 @@ function updateCameraOverview() {
             </div>
             <div class="camera-info">
                 <div class="camera-name">${escapeHtml(cam.name)}</div>
-                <div class="camera-meta">${cam.type} • ${cam.capture_interval_seconds}s interval</div>
+                <div class="camera-meta">${escapeHtml(cam.type)} • ${cam.capture_interval_seconds}s interval</div>
                 <div class="camera-status-info">${nextCaptureInfo} ${statusBadge}</div>
             </div>
             <div class="camera-status">
@@ -1327,15 +1592,17 @@ function updateCameraOverview() {
     
     hydratePreviewImages();
     startSmoothImageRefresh();
-    initLastDisplayedCaptureTimes();
+    initLastDisplayedSuccessTimes();
 }
 
-function initLastDisplayedCaptureTimes() {
+function initLastDisplayedSuccessTimes() {
     if (!status?.orchestrator) return;
     status.orchestrator.camera_stats?.forEach((cs) => {
-        const t = cs.capture_stats?.last_capture_time;
-        if (t) {
-            lastDisplayedCaptureTime.set(cs.camera_id, new Date(t).getTime());
+        const t = new Date(cs.last_success).getTime();
+        // Skip a camera that never captured (Go zero time) instead of seeding
+        // the map with a meaningless negative success timestamp.
+        if (t > 0) {
+            lastDisplayedSuccessTime.set(cs.camera_id, t);
         }
     });
 }
@@ -1426,6 +1693,21 @@ function updateCameraList() {
     startSmoothImageRefresh();
 }
 
+// Maps the stable upload failure classes from the bridge upload worker to
+// labels that steer an operator toward the fix.
+function uploadClassLabel(cls) {
+    switch (cls) {
+        case 'host_key_mismatch':
+            return 'Host key mismatch (check upload roster)';
+        case 'auth_failed':
+            return 'Auth failed (check upload credentials)';
+        case 'timeout':
+            return 'Upload timeout';
+        default:
+            return 'Upload failure';
+    }
+}
+
 function buildCameraCardDetails(cam) {
     let captureStatusText = '';
     if (cam.worker_running && status && status.orchestrator) {
@@ -1445,8 +1727,49 @@ function buildCameraCardDetails(cam) {
     if (status?.orchestrator?.upload_stats?.currently_uploading) {
         uploadStatusText = '<span class="status-active">🔴 Uploading</span>';
     }
+    let uploadAttemptText = '';
+    const attemptAge = timeAgo(cam.worker_last_upload_attempt);
+    if (attemptAge) {
+        uploadAttemptText = `
+            <div class="detail-row">
+                <span class="label">Last Upload Attempt</span>
+                <span class="value">${attemptAge}</span>
+            </div>
+        `;
+    }
     let uploadFailureText = '';
-    if (status?.orchestrator?.upload_stats) {
+    if (cam.worker_last_upload_failure_class) {
+        // Per-camera upload state from the worker: the class steers the
+        // operator, the reason carries the host-specific detail. The age
+        // is the timestamped-history framing: the worker keeps
+        // last-failure state on purpose, so a recovered pipeline shows
+        // when the failure was, not that it is happening now.
+        const perCamReason = cam.worker_last_upload_failure_reason || '';
+        const perCamFailures = status?.orchestrator?.upload_stats?.per_camera_failures?.[cam.id] || 0;
+        const perCamAge = timeAgo(cam.worker_last_upload_failure);
+        uploadFailureText = `
+            <div class="detail-row error">
+                <span class="label">Last Upload Failure</span>
+                <span class="value">${escapeHtml(uploadClassLabel(cam.worker_last_upload_failure_class))}${perCamAge ? ' \u00b7 ' + perCamAge : ''}</span>
+            </div>
+        `;
+        if (perCamFailures > 0) {
+            uploadFailureText += `
+                <div class="detail-row error">
+                    <span class="label">Consecutive Failures</span>
+                    <span class="value">${perCamFailures}</span>
+                </div>
+            `;
+        }
+        if (perCamReason) {
+            uploadFailureText += `
+                <div class="detail-row error">
+                    <span class="label">Last Error</span>
+                    <span class="value">${escapeHtml(perCamReason.substring(0, 50))}</span>
+                </div>
+            `;
+        }
+    } else if (status?.orchestrator?.upload_stats) {
         const failures = status.orchestrator.upload_stats.per_camera_failures?.[cam.id] || 0;
         const lastReason = status.orchestrator.upload_stats.last_failure_reason;
         if (failures > 0) {
@@ -1512,7 +1835,7 @@ function buildCameraCardDetails(cam) {
     return `
         <div class="detail-row">
             <span class="label">Type</span>
-            <span class="value">${cam.type}</span>
+            <span class="value">${escapeHtml(cam.type)}</span>
         </div>
         <div class="detail-row">
             <span class="label">Capture Interval</span>
@@ -1524,13 +1847,14 @@ function buildCameraCardDetails(cam) {
         </div>
         <div class="detail-row">
             <span class="label">Upload User</span>
-            <span class="value">${cam.upload?.username || 'Not configured'}</span>
+            <span class="value">${escapeHtml(cam.upload?.username || 'Not configured')}</span>
         </div>
         <div class="detail-row">
             <span class="label">Upload Host</span>
-            <span class="value">${cam.upload?.host || 'upload.aviationwx.org'}</span>
+            <span class="value">${escapeHtml(cam.upload?.host || 'upload.aviationwx.org')}</span>
         </div>
         ${captureErrorText}
+        ${uploadAttemptText}
         ${uploadFailureText}
         <div class="queue-health">
             <div class="queue-health-label">
@@ -1578,6 +1902,11 @@ let refreshFailures = 0;
 
 function startAutoRefresh() {
     const tick = async () => {
+        if (!isAuthenticated()) {
+            // Keep the refresh chain alive across sign-out so it resumes on re-login.
+            setTimeout(tick, 5000);
+            return;
+        }
         try {
             if (!(await refreshStatus())) {
                 throw new Error('status refresh failed');
@@ -1612,6 +1941,28 @@ function updateTimeDisplay() {
     
     // Header time display
     document.getElementById('timeDisplay').textContent = `UTC ${formatTime(now, 'UTC')}`;
+}
+
+// timeAgo renders an elapsed time in the most readable unit ("45s ago",
+// "12m ago", "3h ago", "2d ago"). Empty string for an unparseable value.
+function timeAgo(isoValue) {
+    const then = new Date(isoValue);
+    if (isNaN(then)) {
+        return '';
+    }
+    const seconds = Math.max(0, Math.floor((Date.now() - then) / 1000));
+    if (seconds < 60) {
+        return seconds + 's ago';
+    }
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) {
+        return minutes + 'm ago';
+    }
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) {
+        return hours + 'h ago';
+    }
+    return Math.floor(hours / 24) + 'd ago';
 }
 
 function formatTime(date, timezone) {
@@ -1723,7 +2074,7 @@ function getCameraFormHtml(cam = null) {
                 <div class="form-group">
                     <label for="camName">Display Name</label>
                     <input type="text" id="camName" class="form-control" required
-                           value="${cam?.name || ''}"
+                           value="${escapeHtml(cam?.name || '')}"
                            placeholder="e.g., KORD West Camera">
                     <p class="form-help">
                         ${isEdit
@@ -1747,14 +2098,14 @@ function getCameraFormHtml(cam = null) {
                     <div class="form-group">
                         <label for="camSnapshotUrl">Snapshot URL</label>
                         <input type="url" id="camSnapshotUrl" class="form-control" 
-                               value="${cam?.snapshot_url || ''}"
+                               value="${escapeHtml(cam?.snapshot_url || '')}"
                                placeholder="http://192.168.1.100/snapshot.jpg">
                     </div>
                     <div class="form-row">
                         <div class="form-group">
                             <label for="camAuthUser">Camera Username</label>
                             <input type="text" id="camAuthUser" class="form-control" 
-                                   value="${cam?.auth?.username || ''}"
+                                   value="${escapeHtml(cam?.auth?.username || '')}"
                                    placeholder="admin">
                         </div>
                         <div class="form-group">
@@ -1769,14 +2120,14 @@ function getCameraFormHtml(cam = null) {
                     <div class="form-group">
                         <label for="camRtspUrl">RTSP URL</label>
                         <input type="text" id="camRtspUrl" class="form-control" 
-                               value="${cam?.rtsp?.url || ''}"
+                               value="${escapeHtml(cam?.rtsp?.url || '')}"
                                placeholder="rtsp://192.168.1.100:554/stream">
                     </div>
                     <div class="form-row">
                         <div class="form-group">
                             <label for="camRtspUser">RTSP Username</label>
                             <input type="text" id="camRtspUser" class="form-control" 
-                                   value="${cam?.rtsp?.username || ''}"
+                                   value="${escapeHtml(cam?.rtsp?.username || '')}"
                                    placeholder="admin">
                         </div>
                         <div class="form-group">
@@ -1791,7 +2142,7 @@ function getCameraFormHtml(cam = null) {
                     <div class="form-group">
                         <label for="camOnvifEndpoint">ONVIF Endpoint</label>
                         <input type="text" id="camOnvifEndpoint" class="form-control" 
-                               value="${cam?.onvif?.endpoint || ''}"
+                               value="${escapeHtml(cam?.onvif?.endpoint || '')}"
                                placeholder="http://192.168.1.100/onvif/device_service">
                         <small>Full ONVIF device service URL</small>
                     </div>
@@ -1799,7 +2150,7 @@ function getCameraFormHtml(cam = null) {
                         <div class="form-group">
                             <label for="camOnvifUser">ONVIF Username</label>
                             <input type="text" id="camOnvifUser" class="form-control" 
-                                   value="${cam?.onvif?.username || ''}"
+                                   value="${escapeHtml(cam?.onvif?.username || '')}"
                                    placeholder="admin">
                         </div>
                         <div class="form-group">
@@ -1811,7 +2162,7 @@ function getCameraFormHtml(cam = null) {
                     <div class="form-group">
                         <label for="camOnvifProfile">Profile Token (optional)</label>
                         <input type="text" id="camOnvifProfile" class="form-control" 
-                               value="${cam?.onvif?.profile_token || ''}"
+                               value="${escapeHtml(cam?.onvif?.profile_token || '')}"
                                placeholder="profile_1">
                         <small>Leave empty to use default profile</small>
                     </div>
@@ -1886,7 +2237,7 @@ function getCameraFormHtml(cam = null) {
                     <div class="form-group">
                         <label for="uploadUser">SFTP username (this camera)</label>
                         <input type="text" id="uploadUser" class="form-control" 
-                               value="${cam?.upload?.username || ''}"
+                               value="${escapeHtml(cam?.upload?.username || '')}"
                                required placeholder="e.g. account assigned to this camera">
                     </div>
                     <div class="form-group">
@@ -1903,7 +2254,7 @@ function getCameraFormHtml(cam = null) {
                 <div class="form-group">
                     <label for="uploadHost">Upload Server</label>
                     <input type="text" id="uploadHost" class="form-control" 
-                           value="${cam?.upload?.host || 'upload.aviationwx.org'}"
+                           value="${escapeHtml(cam?.upload?.host || 'upload.aviationwx.org')}"
                            readonly>
                     <p class="form-help">Default server for aviationwx.org</p>
                 </div>
@@ -1919,7 +2270,7 @@ function getCameraFormHtml(cam = null) {
                 <div class="form-group">
                     <label for="uploadBasePath">Upload Directory</label>
                     <input type="text" id="uploadBasePath" class="form-control" 
-                           value="${cam?.upload?.base_path || '/files'}"
+                           value="${escapeHtml(cam?.upload?.base_path || '/files')}"
                            placeholder="/files">
                     <p class="form-help">SFTP base directory for uploads (default: /files)</p>
                 </div>
@@ -2128,10 +2479,10 @@ async function testCamera() {
         } else {
             const errorText = await response.text();
             const msg = errorText.replace(/^Test failed: /, '').trim();
-            resultDiv.innerHTML = `<div class="test-result error">✗ ${msg || 'Snapshot failed'}</div>`;
+            resultDiv.innerHTML = `<div class="test-result error">✗ ${escapeHtml(msg || 'Snapshot failed')}</div>`;
         }
     } catch (err) {
-        resultDiv.innerHTML = `<div class="test-result error">✗ ${err.message}</div>`;
+        resultDiv.innerHTML = `<div class="test-result error">✗ ${escapeHtml(err.message)}</div>`;
     }
 }
 
@@ -2182,17 +2533,19 @@ async function testUpload() {
         if (result.status === 'ok') {
             resultDiv.innerHTML = '<div class="test-result success">✓ SFTP connection successful!</div>';
         } else {
-            resultDiv.innerHTML = `<div class="test-result error">✗ ${result.error || 'Connection failed'}</div>`;
+            resultDiv.innerHTML = `<div class="test-result error">✗ ${escapeHtml(result.error || 'Connection failed')}</div>`;
         }
     } catch (err) {
-        resultDiv.innerHTML = `<div class="test-result error">✗ ${err.message}</div>`;
+        resultDiv.innerHTML = `<div class="test-result error">✗ ${escapeHtml(err.message)}</div>`;
     }
 }
 
 // Settings
 async function saveWebSettings() {
+    // Keep the entered bytes as the password so it matches what the operator signs
+    // in with (the login form does not trim); reject an empty trimmed value.
     const password = document.getElementById('webPassword').value;
-    if (!password) {
+    if (!password.trim()) {
         alert('Please enter a password');
         return;
     }
@@ -2207,19 +2560,9 @@ async function saveWebSettings() {
 
     try {
         // Handler replaces web_console wholesale; merge with GET snapshot so listen port is not cleared.
-        const wc = { ...((config && config.web_console) || {}) };
-        if (!wc.port || wc.port <= 0) {
-            wc.port = DEFAULT_WEB_CONSOLE_PORT;
-        }
         await api('/config', {
             method: 'PUT',
-            body: JSON.stringify({
-                web_console: {
-                    ...wc,
-                    enabled: true,
-                    password: password,
-                },
-            }),
+            body: JSON.stringify({ web_console: buildWebConsolePayload(password) }),
         });
         document.getElementById('webPassword').value = '';
         webConsoleDirty = false;
@@ -2630,6 +2973,7 @@ async function saveGlobalSettings() {
 
 // Setup Wizard + incomplete-config banners
 const SETUP_DISMISSED_KEY = 'aviationwx_setup_dismissed';
+const CONFIG_FAILURE_DISMISSED_KEY = 'aviationwx_config_failure_dismissed';
 let wizardStep = 'timezone';
 
 function setupDismissed() {
@@ -2664,24 +3008,64 @@ function dismissSetupBanner() {
     updateSetupBanner();
 }
 
+function configFailureDismissed() {
+    try {
+        return sessionStorage.getItem(CONFIG_FAILURE_DISMISSED_KEY) === '1';
+    } catch {
+        return false;
+    }
+}
+
+function setConfigFailureDismissed(v) {
+    try {
+        if (v) {
+            sessionStorage.setItem(CONFIG_FAILURE_DISMISSED_KEY, '1');
+        } else {
+            sessionStorage.removeItem(CONFIG_FAILURE_DISMISSED_KEY);
+        }
+    } catch {
+        // ignore
+    }
+}
+
+function dismissConfigFailureBanner() {
+    setConfigFailureDismissed(true);
+    renderConfigBanners();
+}
+
 function renderConfigBanners() {
     const host = document.getElementById('configBanners');
     if (!host) return;
-    const select = window.selectConfigBanners;
-    if (typeof select !== 'function') {
-        host.innerHTML = '';
-        return;
-    }
-    const banners = select({ config, status, cameras, stations }) || [];
-    host.innerHTML = banners.map((b) => {
-        const tone = b.tone === 'strong' ? 'banner-strong' : (b.tone === 'soft' ? 'banner-soft' : 'banner-info');
-        return `<div class="banner ${tone}" data-banner-id="${escapeHtml(b.id)}">
+    const parts = [];
+    // A failed /api/config load is an operational error, not an incomplete-config
+    // state, so it renders ahead of the setup banners and never routes through
+    // selectConfigBanners. It also renders when that selector is unavailable.
+    const failure = window.configLoadFailureBanner
+        ? window.configLoadFailureBanner({ configLoadFailed, dismissed: configFailureDismissed() })
+        : null;
+    if (failure) {
+        parts.push(`<div class="banner banner-error" data-banner-id="${escapeHtml(failure.id)}">
             <div class="banner-content">
-                <h3>${escapeHtml(b.title)}</h3>
-                <p>${escapeHtml(b.body)}</p>
+                <h3>${escapeHtml(failure.title)}</h3>
+                <p>${escapeHtml(failure.body)}</p>
+                <button type="button" class="btn btn-secondary" onclick="dismissConfigFailureBanner()">Dismiss</button>
             </div>
-        </div>`;
-    }).join('');
+        </div>`);
+    }
+    const select = window.selectConfigBanners;
+    if (typeof select === 'function') {
+        const banners = select({ config, status, cameras, stations }) || [];
+        for (const b of banners) {
+            const tone = b.tone === 'strong' ? 'banner-strong' : (b.tone === 'soft' ? 'banner-soft' : 'banner-info');
+            parts.push(`<div class="banner ${tone}" data-banner-id="${escapeHtml(b.id)}">
+                <div class="banner-content">
+                    <h3>${escapeHtml(b.title)}</h3>
+                    <p>${escapeHtml(b.body)}</p>
+                </div>
+            </div>`);
+        }
+    }
+    host.innerHTML = parts.join('');
 }
 
 function wizardFooter(primaryLabel, primaryFn, { showSkip = false, skipFn = null, showBack = false, backFn = null } = {}) {
@@ -2990,7 +3374,7 @@ let maxLogLines = 500;
 function startLiveLogs() {
     // Poll Docker logs every 2 seconds
     setInterval(async () => {
-        if (logsPaused) return;
+        if (logsPaused || !isAuthenticated()) return;
         
         try {
             const response = await fetchWithAuth('/api/logs?tail=100');
@@ -3091,14 +3475,16 @@ document.addEventListener('keydown', (e) => {
     }
 });
 
-// Periodic refresh
+// Periodic refresh (skipped while not authenticated so it cannot 401-storm the login screen)
 setInterval(async () => {
-    await refreshStatus();
+    if (isAuthenticated()) {
+        await refreshStatus();
+    }
 }, 30000);
 
-// Smooth image refresh: only when a new capture exists (last_capture_time changed)
+// Smooth image refresh: only when a new successful capture exists (last_success changed)
 let imageRefreshIntervals = new Map();
-let lastDisplayedCaptureTime = new Map();
+let lastDisplayedSuccessTime = new Map();
 
 function startSmoothImageRefresh() {
     imageRefreshIntervals.forEach((interval) => clearInterval(interval));
@@ -3119,16 +3505,17 @@ function startSmoothImageRefresh() {
 }
 
 function smoothRefreshImage(cameraId) {
-    if (!window.shouldRefreshPreview?.(cameraId, lastDisplayedCaptureTime, status)) {
+    if (!isAuthenticated()) return;
+    if (!window.shouldRefreshPreview?.(cameraId, lastDisplayedSuccessTime, status)) {
         return;
     }
 
     const camStats = status?.orchestrator?.camera_stats?.find((cs) => cs.camera_id === cameraId);
-    const newCaptureTime = new Date(camStats.capture_stats.last_capture_time).getTime();
+    const newSuccessTime = new Date(camStats?.last_success).getTime();
 
     loadAuthenticatedPreview(cameraId).then(() => {
         if (previewBlobURLs.has(cameraId)) {
-            lastDisplayedCaptureTime.set(cameraId, newCaptureTime);
+            lastDisplayedSuccessTime.set(cameraId, newSuccessTime);
         }
     });
 }

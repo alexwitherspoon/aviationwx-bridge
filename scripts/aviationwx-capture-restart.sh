@@ -1,6 +1,6 @@
 #!/bin/bash
 # AviationWX.org Bridge host helper: restart container when /readyz is unreachable or
-# returns HTTP 503 (capture not ready), with consecutive-check thresholds, cooldown, and
+# returns HTTP 503 (process not ready), with consecutive-check thresholds, cooldown, and
 # max restarts per 24h.
 #
 # Installed by install.sh (aviationwx-capture-restart.timer, every 5 minutes) and invoked
@@ -196,7 +196,7 @@ main() {
 			write_state "$consecutive_unready" 0 "$pruned_restarts"
 			return 0
 		fi
-		try_restart "capture readiness stuck" "$consecutive_unready" 0 "$pruned_restarts" "$now_epoch"
+		try_restart "process not ready" "$consecutive_unready" 0 "$pruned_restarts" "$now_epoch"
 		return $?
 	fi
 

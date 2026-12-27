@@ -50,10 +50,12 @@ type OrchestratorConfig struct {
 	Timezone string // IANA timezone, e.g., "America/Los_Angeles"
 
 	// Upload settings
-	MinUploadInterval     time.Duration // Default: 1 second
-	AuthBackoffSecs       int           // Default: 60
-	MaxConcurrentUploads  int           // Default: 2 (conservative for slow networks)
-	MaxConcurrentCaptures int           // Default: 1; global limit on simultaneous capture jobs
+	MinUploadInterval     time.Duration                     // Default: 1 second
+	AuthBackoffSecs       int                               // Default: 60
+	MaxConcurrentUploads  int                               // Default: 2 (conservative for slow networks)
+	MaxConcurrentCaptures int                               // Default: 1; global limit on simultaneous capture jobs
+	OnError               func(fingerprint, message string) // Optional: forward upload failure fingerprints to the health reporter
+	OnAttempt             func(cameraID string)             // Optional: each upload attempt, for the bridge-lifetime silence monitor
 
 	// Resource management
 	ResourceLimiter *resource.Limiter // Optional: limits concurrent CPU-intensive work
@@ -191,6 +193,7 @@ func (o *Orchestrator) AddCamera(cam camera.Camera, config CameraConfig, interva
 	o.captureWorkers[cameraID] = worker
 
 	// Create upload worker if it doesn't exist yet
+	uploadWorkerStarted := false
 	if o.uploadWorker == nil {
 		maxConcurrent := 2 // Default
 		if o.config.MaxConcurrentUploads > 0 {
@@ -204,17 +207,27 @@ func (o *Orchestrator) AddCamera(cam camera.Camera, config CameraConfig, interva
 			MaxConcurrent:     maxConcurrent,
 			// Hourly SFTP probe per camera when that camera's queue is empty.
 			ConnectionProbeInterval: time.Hour,
+			NoteError:               o.config.OnError,
+			OnAttempt:               o.config.OnAttempt,
 			Logger:                  o.logger,
 		}
 		o.uploadWorker = NewUploadWorker(uploadConfig)
+		uploadWorkerStarted = true
 	}
 
 	// Add queue with camera-specific uploader
 	o.uploadWorker.AddQueue(cameraID, q, config, uploader)
 
-	// If orchestrator has already been started, start this worker immediately
+	// If orchestrator has already been started, start this worker immediately.
+	// A newly created upload worker needs Start() as well: the orchestrator
+	// level Start() already ran, so without this the camera's images would
+	// queue forever (bridge booted with zero cameras, camera added later).
 	if !o.startTime.IsZero() {
 		worker.Start()
+		if uploadWorkerStarted {
+			o.uploadWorker.Start()
+			o.logger.Info("Upload worker started (hot-reload)")
+		}
 		o.logger.Info("Capture worker started (hot-reload)", "camera", cameraID)
 	}
 
@@ -362,6 +375,18 @@ func (o *Orchestrator) SetCameraUploader(cameraID string, uploader upload.Client
 	uw.SetUploader(cameraID, uploader)
 }
 
+// GetCameraUploadState returns the per-camera upload health view. Zero
+// state when the upload worker does not exist yet or the camera is unknown.
+func (o *Orchestrator) GetCameraUploadState(cameraID string) CameraUploadState {
+	o.mu.RLock()
+	uw := o.uploadWorker
+	o.mu.RUnlock()
+	if uw == nil {
+		return CameraUploadState{}
+	}
+	return uw.GetCameraUploadState(cameraID)
+}
+
 // SetBridgeTimezone updates the stored IANA timezone used when recreating authority (e.g. SNTP restart).
 func (o *Orchestrator) SetBridgeTimezone(tz string) {
 	o.mu.Lock()
@@ -439,29 +464,16 @@ func (o *Orchestrator) Stop() {
 	o.logger.Info("Orchestrator stopped")
 }
 
-// GetCaptureReadinessPoints returns minimal capture state for /readyz without global queue stats.
-func (o *Orchestrator) GetCaptureReadinessPoints() (running bool, uptime time.Duration, points []CaptureReadinessPoint) {
+// Running reports whether the orchestrator is running: it is constructed and not stopped.
+// It is the lightweight check backing /readyz and does not inspect capture workers. It means
+// "the scheduler exists and was not stopped", so a scheduler whose capture workers all died
+// without stopping the orchestrator still reports running. Start's error return is treated as
+// non-fatal by the caller and does not cancel the context, so a failed start also reports
+// running. Source health is per-source, not part of this check.
+func (o *Orchestrator) Running() bool {
 	o.mu.RLock()
-	running = o.ctx.Err() == nil
-	if !o.startTime.IsZero() {
-		uptime = time.Since(o.startTime)
-	}
-	workers := make(map[string]*CaptureWorker, len(o.captureWorkers))
-	for cameraID, worker := range o.captureWorkers {
-		workers[cameraID] = worker
-	}
-	o.mu.RUnlock()
-
-	points = make([]CaptureReadinessPoint, 0, len(workers))
-	for cameraID, worker := range workers {
-		lastSuccess, interval := worker.GetReadinessPoint()
-		points = append(points, CaptureReadinessPoint{
-			CameraID:    cameraID,
-			Interval:    interval,
-			LastSuccess: lastSuccess,
-		})
-	}
-	return running, uptime, points
+	defer o.mu.RUnlock()
+	return o.ctx.Err() == nil
 }
 
 // GetStatus returns the current orchestrator status.
@@ -542,13 +554,6 @@ type OrchestratorStatus struct {
 	UploadStats      UploadStats            `json:"upload_stats"`
 	GlobalQueueStats queue.GlobalQueueStats `json:"global_queue_stats"`
 	TimeInfo         timepkg.TimeInfo       `json:"time_info"`
-}
-
-// CaptureReadinessPoint is a lightweight capture snapshot for /readyz.
-type CaptureReadinessPoint struct {
-	CameraID    string
-	Interval    time.Duration
-	LastSuccess time.Time
 }
 
 // CameraLastError is the capture error shown in the web console (Message matches UI).

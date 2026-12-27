@@ -48,8 +48,8 @@ The supervised install needs a Linux host with Docker and systemd (Raspberry Pi 
 ### After Installation
 
 - **Web Console**: `http://<device-ip>:1229`
-- **Default Password**: `aviationwx` (change immediately!)
-- **Health Check**: `http://<device-ip>:1229/readyz` (capture readiness; `/healthz` for process-level status)
+- **Default Username / Password**: `admin` / `aviationwx` (change immediately!)
+- **Health Check**: `http://<device-ip>:1229/readyz` (process readiness; `/healthz` for aggregated status)
 
 ### Network exposure
 
@@ -82,11 +82,19 @@ Install enables layered recovery instead of a blind daily container restart:
 
 | Mechanism | Interval | Action |
 |-----------|----------|--------|
-| **Watchdog** | Every 1 min | NTP/network/Docker fixes; restarts **exited** container; runs capture-restart for `/readyz` failures (Docker **unhealthy** uses same rate limits, ~5 min to restart on 503) |
+| **Watchdog** | Every 1 min | NTP/network/Docker fixes; restarts **exited** container; runs capture-restart on process-level `/readyz` failures (Docker **unhealthy** uses same rate limits, ~5 min to restart on 503) |
 | **Capture-restart timer** | Every 5 min | Same script as watchdog backup; slower streak accumulation (~25 min to restart on 503) |
 | **Bridge (in-process)** | Continuous | Queue resume after drain/space recovery; hourly SFTP probe per empty camera queue; camera retry/restart every 15 min |
 
-Docker health checks use **`/readyz`** so an alive but non-capturing container is unhealthy.
+Docker health checks use **`/readyz`** for process-level readiness. A down camera or weather
+source does not mark the container unhealthy; the workers retry on their own and source health
+is reported per source in `/api/status` and the console. The container is unhealthy only when
+the scheduler is not running, or the app is hung or unreachable.
+
+For fleet-level capture health, the outbound health heartbeat carries per-subsystem status: the
+cameras subsystem degrades when any source is backing off or errored. `/readyz` is process-only,
+so a monitor that watches only `/readyz` or Docker health will not see a camera outage. Alert on
+the heartbeat's camera subsystem, or per-source `/api/status`, for source-level failures.
 
 Do not add a nightly container restart cron unless you have a specific ops reason; capture-restart targets stale state without disrupting healthy sites.
 
@@ -189,10 +197,38 @@ Do not mount the Docker socket into the bridge container to enable in-container 
 ### Initial Setup
 
 1. Open web console at `http://<ip>:1229`
-2. Log in with default password (`aviationwx`)
+2. Log in with default username/password (`admin` / `aviationwx`)
 3. **Change the password immediately**
 4. Set your timezone
 5. Add cameras with their SFTP credentials
+
+### Forgot the console password
+
+The console password is stored as a bcrypt hash on the device. If you forget it, reset
+it over SSH. On a supervised install the bridge runs in Docker, and the CLI runs the
+reset inside the container and restarts it:
+
+```bash
+ssh <your-device-ip>
+sudo aviationwx set-web-password 'a new password'
+```
+
+The login screen's "Sign in" card shows the same command as a hint. The reset requires a
+bridge image that supports `set-web-password` (it runs inside the container); if the
+image is older, update the bridge first, otherwise the command reports an error instead
+of silently succeeding. Fresh installs and password changes store only a bcrypt hash in
+the live config; an install upgraded from an older version keeps its previous value in
+the config until the password is next changed, and the reset keeps a backup copy
+(`global.json.bak`) that can retain that previous value. The password also appears on
+the command line and in the login shell's history for the moment you run the reset. The
+bridge container must be running for the reset; if it is down, bring it up first with
+`sudo aviationwx recovery` or by restarting the supervised service.
+
+Hashed console auth costs CPU per attempt, so failed console logins are throttled per
+source IP (a short lockout after repeated failures) to keep brute force slow and bounded
+on low-power devices. The budget is per source IP, so every operator behind one shared
+egress IP (for example a corporate VPN or NAT) shares a single failed-login budget and
+collectively lock each other out for a minute.
 
 ### Get SFTP Credentials
 
@@ -272,12 +308,12 @@ aviationwx.yourdomain.com {
 
 | Endpoint | Purpose |
 |----------|---------|
-| `/readyz` | Capture readiness (Docker health check; 503 when stale) |
-| `/healthz` | Process and orchestrator status (503 when capture not ready) |
+| `/readyz` | Process readiness (Docker health check; 503 when the scheduler is not running) |
+| `/healthz` | Process and orchestrator status (503 when the scheduler is not running) |
 | `/api/status` | Detailed system status (JSON) |
 
 ```bash
-# Capture readiness (matches Docker HEALTHCHECK)
+# Process readiness (matches Docker HEALTHCHECK)
 curl -s -o /dev/null -w "%{http_code}\n" http://localhost:1229/readyz
 
 # Process health

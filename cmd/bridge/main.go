@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/signal"
@@ -28,6 +29,7 @@ import (
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/upload"
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/web"
 	"github.com/alexwitherspoon/aviationwx-bridge/pkg/health"
+	"golang.org/x/crypto/bcrypt"
 )
 
 func init() {
@@ -90,6 +92,7 @@ type Bridge struct {
 	systemMonitor   *health.SystemMonitor
 	timeHealth      *timehealth.TimeHealth
 	resourceLimiter *resource.Limiter
+	silenceMonitor  *uploadSilenceMonitor
 	log             *logger.Logger
 
 	// Preview cache (in-memory only)
@@ -127,6 +130,76 @@ type CachedImage struct {
 // cameraRetryInterval is how often enabled cameras that failed to start at boot are retried.
 const cameraRetryInterval = 15 * time.Minute
 
+// runSetWebPassword implements the set-web-password CLI subcommand: it writes a bcrypt
+// hash of the new console password into global.json and exits. It reads and writes
+// global.json directly so a corrupt or unreadable config is never replaced by defaults:
+// a recovery tool must not wipe the rest of the configuration. This matches the config
+// service's own update path, which also models only the fields the binary knows, so the
+// reset should run against an image at least as new as the config's writer. The host
+// aviationwx CLI runs it inside the container (docker exec), then restarts the container.
+func runSetWebPassword(args []string) int {
+	if len(args) != 1 || args[0] == "" {
+		fmt.Fprintln(os.Stderr, "usage: bridge set-web-password NEW_PASSWORD")
+		return 2
+	}
+	configDir := os.Getenv("AVIATIONWX_CONFIG_DIR")
+	if configDir == "" {
+		configDir = "/data"
+	}
+	globalPath := filepath.Join(configDir, "global.json")
+
+	var gs config.GlobalSettings
+	original, readErr := os.ReadFile(globalPath)
+	if readErr == nil {
+		if err := json.Unmarshal(original, &gs); err != nil {
+			fmt.Fprintf(os.Stderr, "set-web-password: %s is corrupt (%v); refusing to overwrite it\n", globalPath, err)
+			return 1
+		}
+	} else if !os.IsNotExist(readErr) {
+		fmt.Fprintf(os.Stderr, "set-web-password: %v\n", readErr)
+		return 1
+	} else {
+		gs.Version = 2 // a missing file is a fresh install; write the current schema version
+	}
+
+	if gs.WebConsole == nil {
+		gs.WebConsole = &config.WebConsole{}
+	}
+	// Keep the web PUT and this recovery CLI in lockstep: a reset back to the shipped
+	// default would re-arm the forced-change gate, so reject it here too.
+	if strings.TrimSpace(args[0]) == "aviationwx" {
+		fmt.Fprintln(os.Stderr, "set-web-password: password must differ from the default")
+		return 1
+	}
+	h, err := bcrypt.GenerateFromPassword([]byte(args[0]), bcrypt.DefaultCost)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "set-web-password: %v\n", err)
+		return 1
+	}
+	gs.WebConsole.PasswordHash = string(h)
+	gs.WebConsole.Password = ""
+
+	// Keep an atomic backup of the original, then write atomically so a failed or
+	// partial write never leaves the live config or its backup corrupt.
+	if readErr == nil {
+		if err := config.WriteFileAtomic(globalPath+".bak", original); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not backup global config: %v\n", err)
+		}
+	}
+	data, err := json.MarshalIndent(&gs, "", "  ")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "set-web-password: %v\n", err)
+		return 1
+	}
+	if err := config.WriteFileAtomic(globalPath, data); err != nil {
+		fmt.Fprintf(os.Stderr, "set-web-password: %v\n", err)
+		return 1
+	}
+
+	fmt.Fprintln(os.Stdout, "Web console password updated.")
+	return 0
+}
+
 func main() {
 	// Panic recovery - log crashes and exit gracefully
 	defer func() {
@@ -136,6 +209,18 @@ func main() {
 			os.Exit(2)
 		}
 	}()
+
+	// CLI subcommands run and exit; no args starts the server. An unknown first
+	// argument fails loudly rather than silently starting a second server.
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "set-web-password":
+			os.Exit(runSetWebPassword(os.Args[2:]))
+		default:
+			fmt.Fprintf(os.Stderr, "bridge: unknown command %q\n", os.Args[1])
+			os.Exit(2)
+		}
+	}
 
 	// Initialize logger
 	logger.Init()
@@ -218,6 +303,7 @@ func main() {
 		systemMonitor:      health.NewSystemMonitor(queuePath),
 		timeHealth:         timeHealth,
 		resourceLimiter:    resourceLimiter,
+		silenceMonitor:     newUploadSilenceMonitor(),
 		log:                log,
 		lastCaptures:       make(map[string]*CachedImage),
 		cameraWorkerStatus: make(map[string]*CameraWorkerStatus),
@@ -252,7 +338,7 @@ func main() {
 	bridge.webServer = web.NewServer(web.ServerConfig{
 		ConfigService:             configService,
 		GetStatus:                 bridge.getStatusCached,
-		GetCaptureReadiness:       bridge.getCaptureReadiness,
+		GetReadiness:              bridge.getReadiness,
 		TestCamera:                bridge.testCamera,
 		TestUpload:                bridge.testUpload,
 		TestAPIBootstrap:          bridge.testAPIBootstrap,
@@ -278,6 +364,10 @@ func main() {
 
 	retryStop := make(chan struct{})
 	go bridge.retryFailedCamerasLoop(retryStop)
+	// The silence monitor runs for the bridge lifetime, independent of any
+	// worker: no camera at boot, a hot-added camera, and a wedged upload
+	// coordinator must all keep reporting.
+	go tickLoop(retryStop, uploadSilenceCheckInterval, bridge.checkUploadSilence)
 
 	// Start web server with panic recovery
 	webErrChan := make(chan error, 1)
@@ -292,7 +382,8 @@ func main() {
 		port := configService.GetWebPort()
 		log.Info("Web console available",
 			"url", fmt.Sprintf("http://localhost:%d", port),
-			"password", configService.GetWebPassword())
+			"username", configService.GetWebUsername(),
+			"password_set", configService.WebPasswordSet())
 		if err := bridge.webServer.Start(); err != nil {
 			log.Error("Web server error", "error", err)
 			webErrChan <- err
@@ -334,6 +425,29 @@ func main() {
 	log.Info("Goodbye!")
 }
 
+// orchConfig builds the scheduler orchestrator config for the bridge.
+// The callback wiring is load-bearing: without OnError the failure
+// fingerprints never reach the health feed, and without OnAttempt the
+// silence monitor would report every camera from first sight. Tests pin
+// this function's output.
+func orchConfig(queuePath string, global config.GlobalSettings, onUploadError func(fingerprint, message string), onUploadAttempt func(cameraID string), limiter *resource.Limiter, log *logger.Logger) scheduler.OrchestratorConfig {
+	maxConcurrent := config.EffectiveMaxConcurrentUploads(global)
+	maxCaptures := config.EffectiveMaxConcurrentCaptures(global)
+
+	return scheduler.OrchestratorConfig{
+		QueueBasePath:         queuePath,
+		QueueMaxTotalMB:       100,
+		QueueMaxHeapMB:        400,
+		Timezone:              global.Timezone,
+		MaxConcurrentUploads:  maxConcurrent,
+		MaxConcurrentCaptures: maxCaptures,
+		ResourceLimiter:       limiter,
+		Logger:                log,
+		OnError:               onUploadError,
+		OnAttempt:             onUploadAttempt,
+	}
+}
+
 // initOrchestrator initializes the orchestrator and adds cameras
 func (b *Bridge) initOrchestrator() error {
 	queuePath := os.Getenv("AVIATIONWX_QUEUE_PATH")
@@ -342,19 +456,22 @@ func (b *Bridge) initOrchestrator() error {
 	}
 
 	global := b.configService.GetGlobal()
-	maxConcurrent := config.EffectiveMaxConcurrentUploads(global)
-	maxCaptures := config.EffectiveMaxConcurrentCaptures(global)
 
-	orch, err := scheduler.NewOrchestrator(scheduler.OrchestratorConfig{
-		QueueBasePath:         queuePath,
-		QueueMaxTotalMB:       100,
-		QueueMaxHeapMB:        400,
-		Timezone:              global.Timezone,
-		MaxConcurrentUploads:  maxConcurrent,
-		MaxConcurrentCaptures: maxCaptures,
-		ResourceLimiter:       b.resourceLimiter,
-		Logger:                b.log,
-	})
+	// Upload failures reach the core as error fingerprints so a silent
+	// failure (host-key mismatch, dead endpoint) shows up in the health
+	// report instead of only in logs nobody reads.
+	var onUploadError func(fingerprint, message string)
+	if b.apiReporter != nil {
+		onUploadError = b.apiReporter.NoteError
+	}
+
+	// Every attempt feeds the silence monitor, which owns the silence
+	// baseline the worker no longer keeps.
+	onUploadAttempt := func(cameraID string) {
+		b.silenceMonitor.noteAttempt(cameraID, time.Now())
+	}
+
+	orch, err := scheduler.NewOrchestrator(orchConfig(queuePath, global, onUploadError, onUploadAttempt, b.resourceLimiter, b.log))
 	if err != nil {
 		return fmt.Errorf("create orchestrator: %w", err)
 	}
@@ -412,7 +529,7 @@ func cameraCaptureInterval(cam config.Camera) time.Duration {
 	return time.Duration(secs) * time.Second
 }
 
-// cameraStaleThreshold returns max(readyzMinStale, 3×capture interval), same formula as /readyz.
+// cameraStaleThreshold returns max(readyzMinStale, 3×capture interval), the stale-worker restart window.
 func cameraStaleThreshold(interval time.Duration) time.Duration {
 	if interval <= 0 {
 		interval = 60 * time.Second
@@ -425,9 +542,147 @@ func cameraStaleThreshold(interval time.Duration) time.Duration {
 	return threshold
 }
 
-// readyzMinStale is the minimum staleness window for /readyz and stale worker restart.
+// readyzMinStale is the minimum staleness window for the stale capture worker restart.
 func readyzMinStale() time.Duration {
 	return envDurationSeconds("AVIATIONWX_READYZ_STALE_SECONDS", 900)
+}
+
+// uploadSilenceCheckInterval is how often the silence monitor runs. The
+// monitor lives in main, not in the upload worker, on purpose: a bridge
+// that booted with zero cameras, a hot-added camera, and a wedged worker
+// coordinator must all keep reporting.
+const uploadSilenceCheckInterval = time.Minute
+
+// silenceState is the monitor's memory for one camera. addedAt is the
+// silence baseline (first sight, or the last config save); lastAttempt is
+// a sticky high-water mark fed by the upload worker, so a worker rebuild
+// that resets the worker's own state cannot erase a recent attempt.
+type silenceState struct {
+	addedAt     time.Time
+	lastAttempt time.Time
+}
+
+// silenceEntry names a camera that breached its silence window, with the
+// window that fired so the operator sees the threshold, not just the fact.
+type silenceEntry struct {
+	ID        string
+	Threshold time.Duration
+}
+
+// silenceBreached is the silence rule: no upload attempt within threshold
+// of the last attempt, or, for a camera that never attempted, within
+// threshold of first sight. Same shape as the readyz staleness rule.
+func silenceBreached(addedAt, lastAttempt, now time.Time, threshold time.Duration) bool {
+	since := addedAt
+	if lastAttempt.After(since) {
+		since = lastAttempt
+	}
+	if since.IsZero() {
+		return false
+	}
+	return now.Sub(since) > threshold
+}
+
+// uploadSilenceMonitor reports upload.no_attempts:<camera> for enabled
+// cameras with no upload attempt within their staleness threshold. A dead
+// pipeline has no other signal: the retry code never gives up, so worker
+// or queue death shows up as silence rather than as a repeating error.
+// The roster is the enabled camera configuration, not the worker's held
+// set, so a camera whose uploader failed to start is reported too.
+type uploadSilenceMonitor struct {
+	mu     sync.Mutex
+	states map[string]silenceState
+}
+
+func newUploadSilenceMonitor() *uploadSilenceMonitor {
+	return &uploadSilenceMonitor{states: make(map[string]silenceState)}
+}
+
+// noteAttempt records an upload attempt. The upload worker calls it on
+// every attempt, which can be before the monitor's first tick.
+func (m *uploadSilenceMonitor) noteAttempt(cameraID string, now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	st, ok := m.states[cameraID]
+	if !ok {
+		// First sight dates from the attempt: the camera was added and
+		// attempted within the same window.
+		m.states[cameraID] = silenceState{addedAt: now, lastAttempt: now}
+		return
+	}
+	if now.After(st.lastAttempt) {
+		st.lastAttempt = now
+		m.states[cameraID] = st
+	}
+}
+
+// reset drops a camera's baseline. Called on config save and delete: a
+// config change can alter behavior, and the save is how an operator clears
+// a resolved incident, so the silence clock restarts.
+func (m *uploadSilenceMonitor) reset(cameraID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.states, cameraID)
+}
+
+// check evaluates every enabled camera and maintains the baselines:
+// initialized on first sight, preserved across worker restarts (the 15m
+// restart loop must not be able to outrun the silence window), pruned
+// when a camera leaves the enabled set.
+func (m *uploadSilenceMonitor) check(cameras []config.Camera, now time.Time) []silenceEntry {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var silent []silenceEntry
+	seen := make(map[string]bool, len(cameras))
+	for _, cam := range cameras {
+		if !cam.Enabled {
+			continue
+		}
+		seen[cam.ID] = true
+		st, ok := m.states[cam.ID]
+		if !ok {
+			st = silenceState{addedAt: now}
+			m.states[cam.ID] = st
+		}
+		threshold := cameraStaleThreshold(cameraCaptureInterval(cam))
+		if silenceBreached(st.addedAt, st.lastAttempt, now, threshold) {
+			silent = append(silent, silenceEntry{ID: cam.ID, Threshold: threshold})
+		}
+	}
+	for id := range m.states {
+		if !seen[id] {
+			delete(m.states, id)
+		}
+	}
+	return silent
+}
+
+// checkUploadSilence is the monitor's per-tick entry point: read the
+// enabled camera roster, evaluate silence, report.
+func (b *Bridge) checkUploadSilence() {
+	silent := b.silenceMonitor.check(b.configService.ListCameras(), time.Now())
+	for _, e := range silent {
+		if b.apiReporter != nil {
+			b.apiReporter.NoteError("upload.no_attempts:"+e.ID,
+				fmt.Sprintf("camera %s: no upload attempt within %v", e.ID, e.Threshold))
+		}
+	}
+}
+
+// tickLoop calls fn every interval until stop is closed.
+func tickLoop(stop <-chan struct{}, interval time.Duration, fn func()) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			fn()
+		}
+	}
 }
 
 // cameraWorkerIsStale reports whether a running worker should be removed and restarted.
@@ -665,6 +920,21 @@ func (b *Bridge) getWorkerStatus(cameraID string) map[string]interface{} {
 		result["worker_last_attempt"] = status.LastAttempt.Format(time.RFC3339)
 	}
 
+	// Per-camera upload health from the orchestrator's upload worker. The
+	// class and reason steer the operator: "host_key_mismatch" with the
+	// host named, not "upload failed".
+	if b.orchestrator != nil {
+		us := b.orchestrator.GetCameraUploadState(cameraID)
+		if !us.LastAttempt.IsZero() {
+			result["worker_last_upload_attempt"] = us.LastAttempt.Format(time.RFC3339)
+		}
+		if !us.LastFailure.IsZero() {
+			result["worker_last_upload_failure"] = us.LastFailure.Format(time.RFC3339)
+			result["worker_last_upload_failure_class"] = us.LastFailureClass
+			result["worker_last_upload_failure_reason"] = us.LastFailureReason
+		}
+	}
+
 	return result
 }
 
@@ -700,6 +970,8 @@ func (b *Bridge) createCamera(camConfig config.Camera) (camera.Camera, error) {
 			Username:  camConfig.RTSP.Username,
 			Password:  camConfig.RTSP.Password,
 			Substream: camConfig.RTSP.Substream,
+			TLSVerify: camConfig.RTSP.TLSVerify,
+			CAFile:    camConfig.RTSP.CAFile,
 		}
 	}
 
@@ -780,6 +1052,11 @@ func (b *Bridge) handleConfigEvent(event config.ConfigEvent) {
 		delete(b.cameraWorkerStatus, event.CameraID)
 		b.workerStatusMu.Unlock()
 
+		// A config save restarts the silence clock for this camera: it can
+		// alter behavior, and it is how an operator clears a resolved
+		// incident.
+		b.silenceMonitor.reset(event.CameraID)
+
 		// Add new worker if enabled
 		if camConfig.Enabled {
 			if err := b.addCamera(*camConfig); err != nil {
@@ -805,6 +1082,8 @@ func (b *Bridge) handleConfigEvent(event config.ConfigEvent) {
 		b.workerStatusMu.Lock()
 		delete(b.cameraWorkerStatus, event.CameraID)
 		b.workerStatusMu.Unlock()
+
+		b.silenceMonitor.reset(event.CameraID)
 
 		b.log.Info("Camera removed", "camera", event.CameraID)
 
@@ -1275,6 +1554,7 @@ func (b *Bridge) buildStatus() interface{} {
 	stations := b.configService.ListStations()
 	status["total_stations"] = len(stations)
 	status["first_run"] = len(cameras) == 0 && len(stations) == 0
+	status["console_password_default"] = b.configService.PasswordIsDefault()
 
 	if tag := readHostDataLabel("configured-image-tag.txt"); tag != "" {
 		status["configured_image_tag"] = tag
@@ -1366,14 +1646,11 @@ func (b *Bridge) buildStatus() interface{} {
 	return status
 }
 
-// getCaptureReadiness implements /readyz: reports not-ready (503) when enabled cameras have no recent successful capture.
-// Uses AVIATIONWX_READYZ_GRACE_SECONDS (default 600) after orchestrator start before enforcing staleness,
-// and AVIATIONWX_READYZ_STALE_SECONDS (default 900) as a minimum staleness window; per-camera threshold is
-// max(stale, 3*capture interval) so long-interval cameras are not flagged incorrectly.
-func (b *Bridge) getCaptureReadiness() (bool, string) {
-	grace := envDurationSeconds("AVIATIONWX_READYZ_GRACE_SECONDS", 600)
-	minStale := readyzMinStale()
-
+// getReadiness implements /readyz as process-level readiness: ready when the scheduler is
+// running and serving. Camera and weather staleness are per-source status in /api/status, not
+// readiness gates; the workers retry on their own, so a down source never marks the whole
+// bridge not-ready or triggers a container restart.
+func (b *Bridge) getReadiness() (bool, string) {
 	if b.orchestrator == nil {
 		hasEnabled := false
 		for _, c := range b.configService.ListCameras() {
@@ -1385,23 +1662,7 @@ func (b *Bridge) getCaptureReadiness() (bool, string) {
 		return readinessWithNilOrchestrator(hasEnabled)
 	}
 
-	running, uptime, points := b.orchestrator.GetCaptureReadinessPoints()
-	orch := scheduler.OrchestratorStatus{
-		Running:     running,
-		Uptime:      uptime,
-		CameraCount: len(points),
-		CameraStats: make([]scheduler.CameraStatus, len(points)),
-	}
-	for i, p := range points {
-		orch.CameraStats[i] = scheduler.CameraStatus{
-			CameraID: p.CameraID,
-			CaptureStats: scheduler.CaptureStats{
-				Interval: p.Interval,
-			},
-			LastSuccess: p.LastSuccess,
-		}
-	}
-	return evalCaptureReadiness(grace, minStale, orch, time.Now())
+	return evalProcessReadiness(scheduler.OrchestratorStatus{Running: b.orchestrator.Running()})
 }
 
 func envDurationSeconds(key string, defaultSec int) time.Duration {

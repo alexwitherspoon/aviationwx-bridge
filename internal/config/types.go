@@ -142,6 +142,11 @@ type RTSP struct {
 	Username  string `json:"username,omitempty"`
 	Password  string `json:"password,omitempty"`
 	Substream bool   `json:"substream,omitempty"`
+	// TLSVerify opts back into certificate verification for rtsps:// sources.
+	// Default is verify off, since LAN cameras commonly use self-signed certs.
+	TLSVerify bool `json:"tls_verify,omitempty"`
+	// CAFile, when TLSVerify is set, pins the source by trusting this CA bundle.
+	CAFile string `json:"ca_file,omitempty"`
 }
 
 // Global represents global settings
@@ -199,9 +204,13 @@ func DefaultSNTP() SNTP {
 type WebConsole struct {
 	Enabled  bool   `json:"enabled,omitempty"`  // Default: true
 	Port     int    `json:"port,omitempty"`     // Default: 1229
-	Password string `json:"password,omitempty"` // Default: "aviationwx"
+	Username string `json:"username,omitempty"` // Default: "admin"; must not contain ':' (Basic Auth splits there)
+	// Password is the legacy plaintext console password, kept for migration only.
+	Password string `json:"password,omitempty"`
+	// PasswordHash is the bcrypt hash of the console password; preferred over Password.
+	PasswordHash string `json:"password_hash,omitempty"`
 
-	// Deprecated: use Password instead
+	// Deprecated: use PasswordHash instead
 	BasicAuth *BasicAuth `json:"basic_auth,omitempty"`
 }
 
@@ -256,6 +265,14 @@ type TimeAuthority struct {
 // IsFirstRun returns true if this appears to be an unconfigured installation
 func (c *Config) IsFirstRun() bool {
 	return len(c.Cameras) == 0
+}
+
+// GetWebUsername returns the web console username with fallback to default
+func (c *Config) GetWebUsername() string {
+	if c.WebConsole == nil || c.WebConsole.Username == "" {
+		return "admin"
+	}
+	return c.WebConsole.Username
 }
 
 // GetWebPassword returns the web console password with fallback to default

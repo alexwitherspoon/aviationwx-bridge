@@ -367,7 +367,7 @@ StandardError=journal
 WantedBy=multi-user.target
 EOF
 
-    # Capture-restart timer (/readyz 503 → container restart when capture is stale)
+    # Capture-restart timer (/readyz 503 → container restart when the scheduler is not running)
     cat > /etc/systemd/system/aviationwx-capture-restart.timer << 'EOF'
 [Unit]
 Description=AviationWX.org Bridge Capture Restart Check
@@ -421,24 +421,8 @@ get_tmpfs_size() {
     echo "${AVIATIONWX_TMPFS_SIZE:-${DEFAULT_TMPFS_SIZE}}"
 }
 
-# Migration: stop old container from pre-rename installs (aviationwx-bridge → aviationwx-org-bridge)
-migrate_from_old_container() {
-    local old_container="aviationwx-bridge"
-    local old_container_alt="aviationwx.org-bridge"
-    for c in "$old_container" "$old_container_alt"; do
-        if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$c"; then
-            log_info "Migrating from old container ($c) - stopping and removing..."
-            docker stop "$c" 2>/dev/null || true
-            docker rm "$c" 2>/dev/null || true
-            log_success "Old container removed"
-        fi
-    done
-}
-
 # Initial bootstrap - run boot-update and start container
 bootstrap_container() {
-    migrate_from_old_container
-    
     log_info "Running initial boot-update..."
 
     # Seed last-known-good from GitHub (not the Docker "latest" tag)

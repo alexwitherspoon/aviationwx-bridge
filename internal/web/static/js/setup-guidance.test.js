@@ -103,3 +103,27 @@ test('isFirstRunSetup uses first_run or empty inventories', () => {
     assert.equal(isFirstRunSetup({ total_cameras: 0, total_stations: 0 }), true);
     assert.equal(isFirstRunSetup({ total_cameras: 1, total_stations: 0 }), false);
 });
+
+test('selectConfigBanners does not throw when config is null (initial load order)', () => {
+    const banners = selectConfigBanners({ config: null, status: {}, cameras: [], stations: [] });
+    assert.ok(Array.isArray(banners));
+    assert.equal(banners.length, 0);
+});
+
+test('selectConfigBanners does not throw when every input is null', () => {
+    const banners = selectConfigBanners({ config: null, status: null, cameras: null, stations: null });
+    assert.ok(Array.isArray(banners));
+    assert.equal(banners.length, 0);
+});
+
+test('selectConfigBanners does not throw on a null argument', () => {
+    assert.doesNotThrow(() => selectConfigBanners(null));
+    assert.deepEqual(selectConfigBanners(null), []);
+    assert.deepEqual(selectConfigBanners(), []);
+});
+
+test('firstIncompleteWizardStep does not throw on null config', () => {
+    assert.equal(firstIncompleteWizardStep({ config: null, cameras: [], stations: [] }), 'api');
+    assert.equal(firstIncompleteWizardStep(null), 'api');
+    assert.equal(firstIncompleteWizardStep(), 'api');
+});

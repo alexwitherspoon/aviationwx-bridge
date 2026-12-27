@@ -16,7 +16,7 @@ cd docker && docker compose up --build
 go run ./cmd/bridge
 ```
 
-Web console: http://localhost:1229 (password: aviationwx)
+Web console: http://localhost:1229 (username: admin, password: aviationwx)
 
 **Network model:** The bridge is intended for **private LAN** deployment only. See [DEPLOYMENT.md — Network exposure](DEPLOYMENT.md#network-exposure) and [CONFIG_SCHEMA.md — Web console and network exposure](CONFIG_SCHEMA.md#web-console-and-network-exposure).
 

@@ -25,7 +25,12 @@
  * @param {Array<{enabled?: boolean, id?: string}>} [input.stations]
  * @returns {BannerSpec[]}
  */
-export function selectConfigBanners({ config = {}, status = {}, cameras = [], stations = [] } = {}) {
+export function selectConfigBanners(input) {
+    let { config = {}, status = {}, cameras = [], stations = [] } = input || {};
+    // Banners render before /api/config resolves, so config can still be
+    // null here even though the API never returns null.
+    config = config || {};
+    status = status || {};
     const banners = [];
     const apiCfg = config.api || {};
     const apiLink = status.api_link || {};
@@ -99,8 +104,9 @@ export function selectConfigBanners({ config = {}, status = {}, cameras = [], st
  * @param {object} input
  * @returns {WizardStep}
  */
-export function firstIncompleteWizardStep({ config = {}, cameras = [], stations = [] } = {}) {
-    const api = config.api || {};
+export function firstIncompleteWizardStep(input) {
+    const { config = {}, cameras = [], stations = [] } = input || {};
+    const api = (config || {}).api || {};
     if (!(api.enabled && api.key_set)) {
         return 'api';
     }

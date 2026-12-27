@@ -15,7 +15,7 @@ func TestEligibleForPendingGateWake(t *testing.T) {
 	}
 	w := NewCaptureWorker(CaptureWorkerConfig{
 		Camera:       &mockCamera{id: "cam"},
-		CameraConfig: CameraConfig{ID: "cam", Enabled: true},
+		CameraConfig: CameraConfig{ID: "cam"},
 		Queue:        q,
 		IntervalSecs: 60,
 	})

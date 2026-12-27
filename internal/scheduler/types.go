@@ -10,7 +10,6 @@ import (
 type CameraConfig struct {
 	ID             string
 	RemotePath     string
-	Enabled        bool
 	ImageProcessor *image.Processor // Optional image processor for resize/quality
 }
 

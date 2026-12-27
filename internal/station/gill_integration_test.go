@@ -583,6 +583,45 @@ func TestGillSourcePacesRedialsAfterDrop(t *testing.T) {
 	}
 }
 
+// TestGillSourceReconnectsAfterSilentGateway pins that a gateway which
+// accepts the stream and then sends nothing does not stall the source
+// forever. A silent instrument, a serial fault, or a half-open TCP
+// connection leaves the read loop waiting on bytes that never come; the
+// idle deadline ends the wait so the connection loop reconnects. Without
+// it the station stays reported as connected with no data and no recovery
+// path until the gateway or the bridge restarts.
+func TestGillSourceReconnectsAfterSilentGateway(t *testing.T) {
+	var dials atomic.Int64
+	serve := func(t *testing.T, conn net.Conn) {
+		dials.Add(1)
+		// Hold the stream open and silent: send nothing, exit only when
+		// the bridge closes the connection.
+		_, _ = conn.Read(make([]byte, 1))
+	}
+	addr := startGillStreamServer(t, serve)
+	_, mgr, _ := gillTestStation(t, addr)
+	defer mgr.Stop()
+
+	// Shrink the idle deadline before the first dial so the test does not
+	// sit out the production window. The 2 s redial delay after a closed
+	// session puts the second dial around 2.2 s; five seconds allows two
+	// or three passes and still bounds a tight loop.
+	old := gillReadIdleTimeout
+	gillReadIdleTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { gillReadIdleTimeout = old })
+
+	mgr.SyncFromConfig()
+	time.Sleep(5 * time.Second)
+
+	n := dials.Load()
+	if n < 2 {
+		t.Fatalf("%d dials in 5 s of a silent gateway; the source stalled on the first connection instead of reconnecting", n)
+	}
+	if n > 3 {
+		t.Fatalf("%d dials in 5 s; the redial delay is not bounding the loop", n)
+	}
+}
+
 // TestGillSourcePacesAtDispatchTime pins that the 1 Hz gate is enforced at
 // dispatch time, not receive time: frame one's post is delayed behind
 // another station's postMu hold, so two frames received 1 s apart would

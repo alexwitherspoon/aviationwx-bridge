@@ -253,6 +253,15 @@ const (
 	gillReconnectCap   = 30 * time.Second
 )
 
+// gillReadIdleTimeout bounds how long the stream read loop waits for any
+// byte before treating the connection as dead. Gill instruments emit full
+// data strings about once per second, so a minute of silence is many
+// missed frames: it catches a stopped instrument, a serial fault, or a
+// half-open TCP connection and routes them to the reconnect path instead
+// of a station that reports connected while silently stalled. A var so
+// tests can shrink the window.
+var gillReadIdleTimeout = 60 * time.Second
+
 // gillTestCaptureTimeout bounds how long the console Test waits for the first
 // checksum-verified frame. The instrument emits at 1 Hz, so the window covers
 // several frame opportunities. A var so tests can shrink the window.
@@ -506,12 +515,17 @@ func (s *GillSource) sleepBackoff(d time.Duration) bool {
 
 // readLoop drains the stream until it errors, feeding verified frames to
 // the delivery worker. Any read error is a drop; the connection loop
-// reconnects.
+// reconnects. Each read carries the idle deadline: a gateway that accepts
+// and then goes silent would otherwise block here forever, with the
+// station reported as connected and no data flowing.
 func (s *GillSource) readLoop(conn net.Conn) {
 	reader := &gillFrameReader{}
 	buf := make([]byte, 4096)
 	var lastDropLog time.Time
 	for {
+		if err := conn.SetReadDeadline(time.Now().Add(gillReadIdleTimeout)); err != nil {
+			return
+		}
 		n, err := conn.Read(buf)
 		if n > 0 {
 			now := time.Now()

@@ -253,6 +253,12 @@ func main() {
 	}
 	log.Info("Config service initialized", "dir", configDir)
 
+	// A degraded boot (corrupt, quarantined, or unwritable config files) is
+	// a loud fault, never a silent one (issue #201).
+	for _, problem := range configService.ConfigProblems() {
+		log.Error("config problem", "problem", problem)
+	}
+
 	syncUploadSSHHostKeys(configService, configDir, log)
 	go syncUploadSSHHostKeysLoop(configService, configDir, log)
 
@@ -1479,6 +1485,12 @@ func (b *Bridge) buildAPIHealthRequest() bridgeapi.HealthRequest {
 			Detail: map[string]interface{}{"lan_ok": false},
 		}
 	}
+	if problems := b.configService.ConfigProblems(); len(problems) > 0 {
+		subsystems["config"] = bridgeapi.SubsystemHealth{
+			Status: bridgeapi.StatusDegraded,
+			Detail: map[string]interface{}{"problems": problems},
+		}
+	}
 
 	var resources *bridgeapi.HostResources
 	if b.systemMonitor != nil {
@@ -1555,6 +1567,13 @@ func (b *Bridge) buildStatus() interface{} {
 	status["total_stations"] = len(stations)
 	status["first_run"] = len(cameras) == 0 && len(stations) == 0
 	status["console_password_default"] = b.configService.PasswordIsDefault()
+
+	if problems := b.configService.ConfigProblems(); len(problems) > 0 {
+		status["config_degraded"] = true
+		status["config_problems"] = problems
+	} else {
+		status["config_degraded"] = false
+	}
 
 	if tag := readHostDataLabel("configured-image-tag.txt"); tag != "" {
 		status["configured_image_tag"] = tag

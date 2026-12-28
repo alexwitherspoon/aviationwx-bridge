@@ -352,15 +352,8 @@ func main() {
 	// Subscribe to config changes
 	configService.Subscribe(bridge.handleConfigEvent)
 
-	// Start orchestrator if we have cameras
-	cameras := configService.ListCameras()
-	if bridge.orchestrator != nil && len(cameras) > 0 {
-		if err := bridge.orchestrator.Start(); err != nil {
-			log.Warn("Failed to start orchestrator", "error", err)
-		} else {
-			log.Info("Orchestrator started", "cameras", len(cameras))
-		}
-	}
+	// Start the orchestrator
+	bridge.startOrchestrator()
 
 	retryStop := make(chan struct{})
 	go bridge.retryFailedCamerasLoop(retryStop)
@@ -501,6 +494,22 @@ func (b *Bridge) initOrchestrator() error {
 		"enabled", enabledCount)
 
 	return nil
+}
+
+// startOrchestrator boots the orchestrator at bridge start.
+func (b *Bridge) startOrchestrator() {
+	if b.orchestrator == nil {
+		return
+	}
+	cameras := b.configService.ListCameras()
+	if len(cameras) == 0 {
+		return
+	}
+	if err := b.orchestrator.Start(); err != nil {
+		b.log.Warn("Failed to start orchestrator", "error", err)
+		return
+	}
+	b.log.Info("Orchestrator started", "cameras", len(cameras))
 }
 
 // retryFailedCamerasLoop periodically starts missing camera workers and restarts stale ones.

@@ -430,7 +430,10 @@ func (o *Orchestrator) Start() error {
 	if o.uploadWorker != nil {
 		o.uploadWorker.Start()
 		o.logger.Info("Upload worker started")
-	} else {
+	} else if len(o.captureWorkers) > 0 {
+		// Zero cameras is a normal fresh-install boot: AddCamera creates the
+		// upload worker with the first camera, so this warning only means
+		// something when cameras exist but none got an upload worker.
 		o.logger.Warn("No upload worker configured, images will queue but not upload")
 	}
 

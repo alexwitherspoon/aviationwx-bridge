@@ -496,15 +496,15 @@ func (b *Bridge) initOrchestrator() error {
 	return nil
 }
 
-// startOrchestrator boots the orchestrator at bridge start.
+// startOrchestrator boots the orchestrator at bridge start. It runs even
+// with zero cameras: Start() sets the startTime that AddCamera's hot-start
+// guard keys off, so skipping it here would leave every console-added
+// camera without workers until the next restart (issue #226).
 func (b *Bridge) startOrchestrator() {
 	if b.orchestrator == nil {
 		return
 	}
 	cameras := b.configService.ListCameras()
-	if len(cameras) == 0 {
-		return
-	}
 	if err := b.orchestrator.Start(); err != nil {
 		b.log.Warn("Failed to start orchestrator", "error", err)
 		return

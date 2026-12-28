@@ -659,16 +659,63 @@ func (m *uploadSilenceMonitor) check(cameras []config.Camera, now time.Time) []s
 	return silent
 }
 
-// checkUploadSilence is the monitor's per-tick entry point: read the
-// enabled camera roster, evaluate silence, report.
+// checkUploadSilence is the monitor's per-tick entry point.
 func (b *Bridge) checkUploadSilence() {
-	silent := b.silenceMonitor.check(b.configService.ListCameras(), time.Now())
+	b.checkAndReviveSilence(time.Now())
+}
+
+// checkAndReviveSilence reads the enabled camera roster, evaluates upload
+// silence, reports each breach, and revives the silent cameras. The now
+// parameter is injected so tests can drive the silence window without waiting
+// it out in real time.
+func (b *Bridge) checkAndReviveSilence(now time.Time) {
+	cameras := b.configService.ListCameras()
+	silent := b.silenceMonitor.check(cameras, now)
+	byID := make(map[string]config.Camera, len(cameras))
+	for _, c := range cameras {
+		byID[c.ID] = c
+	}
 	for _, e := range silent {
 		if b.apiReporter != nil {
 			b.apiReporter.NoteError("upload.no_attempts:"+e.ID,
 				fmt.Sprintf("camera %s: no upload attempt within %v", e.ID, e.Threshold))
 		}
+		b.reviveSilentCamera(byID[e.ID])
 	}
+}
+
+// reviveSilentCamera restarts the worker of a camera whose upload pipeline has
+// gone silent. It uses the same teardown and rebuild a console save or the
+// 15-minute retry loop uses: remove the worker, rebuild it (a fresh uploader
+// client and a re-attached queue), then reset the silence clock. The reset
+// bounds revival to at most once per stale threshold per camera, so a pipeline
+// that stays dead is retried on the same cadence as the capture-restart loop
+// instead of every minute. With no orchestrator there is nothing to revive, so
+// it is a no-op and the camera keeps reporting.
+func (b *Bridge) reviveSilentCamera(camConfig config.Camera) {
+	if b.orchestrator == nil || camConfig.ID == "" {
+		return
+	}
+	b.log.Warn("Restarting silent upload pipeline", "camera", camConfig.ID)
+
+	if err := b.orchestrator.RemoveCamera(camConfig.ID); err != nil {
+		b.log.Warn("Silent-pipeline revive: remove worker failed",
+			"camera", camConfig.ID, "error", err)
+	}
+
+	b.workerStatusMu.Lock()
+	delete(b.cameraWorkerStatus, camConfig.ID)
+	b.workerStatusMu.Unlock()
+
+	if err := b.addCamera(camConfig); err != nil {
+		b.log.Warn("Silent-pipeline revive: restart worker failed",
+			"camera", camConfig.ID, "error", err)
+	}
+
+	// Restart the silence clock. If the pipeline recovered, the next real
+	// upload attempt re-arms the detector via noteAttempt anyway; if it is
+	// still dead, the next report and revival are a stale threshold away.
+	b.silenceMonitor.reset(camConfig.ID)
 }
 
 // tickLoop calls fn every interval until stop is closed.

@@ -2,6 +2,7 @@ package upload
 
 import (
 	"errors"
+	"io/fs"
 	"net"
 	"strings"
 )
@@ -59,19 +60,38 @@ func isHostKeyError(err error) bool {
 	return strings.Contains(s, "ssh host key") || strings.Contains(s, "ssh: host key mismatch")
 }
 
-// IsAuthErrorMessage reports whether an error message looks like a
-// credential rejection. The markers are the set the upload worker has always
-// used for fail2ban backoff; both must stay in lockstep.
+// IsAuthErrorMessage reports whether an error is a remote credential
+// rejection: the SSH auth failure shape or a server-side auth denial. The
+// markers are scoped to that context (issue #205): bare substrings used to
+// match a local filesystem permission error or a host-key rejection whose
+// label carries a 401x/403x port. The fail2ban backoff decision stays on
+// this set, so the narrowing keeps credential-hammering protection on the
+// texts a credential rejection actually produces.
 func IsAuthErrorMessage(err error) bool {
 	if err == nil {
 		return false
 	}
+	// A local filesystem fault is never a credential problem, whatever the
+	// text says: a queue-file permission error must not reach the auth
+	// backoff or the auth_failed label.
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		return false
+	}
+	// Host-key rejections are their own class: the classifier reports them
+	// as host_key_mismatch and the backoff state must agree. Their
+	// messages can carry a port whose digits match a status code.
+	if isHostKeyError(err) {
+		return false
+	}
 	s := strings.ToLower(err.Error())
-	return strings.Contains(s, "auth") ||
-		strings.Contains(s, "401") ||
-		strings.Contains(s, "403") ||
-		strings.Contains(s, "login") ||
-		strings.Contains(s, "credential") ||
-		strings.Contains(s, "permission") ||
-		strings.Contains(s, "access denied")
+	return strings.Contains(s, "unable to authenticate") ||
+		strings.Contains(s, "no successful auth") ||
+		strings.Contains(s, "authentication failed") ||
+		strings.Contains(s, "unauthorized") ||
+		strings.Contains(s, "permission denied") ||
+		strings.Contains(s, "access denied") ||
+		strings.Contains(s, "login failed") ||
+		strings.Contains(s, "login required") ||
+		strings.Contains(s, "invalid credential")
 }

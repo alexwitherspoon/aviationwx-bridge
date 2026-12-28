@@ -265,11 +265,16 @@ func TestUploadWorker_IsAuthError(t *testing.T) {
 		{"nil error", nil, false},
 		{"auth error", fmt.Errorf("authentication failed"), true},
 		{"401 error", fmt.Errorf("401 unauthorized"), true},
-		{"403 error", fmt.Errorf("403 forbidden"), true},
+		// 403 is authorization denial after auth, not a credential
+		// rejection: backing off credentials cannot fix it (issue #205).
+		{"403 forbidden is not a credential rejection", fmt.Errorf("403 forbidden"), false},
 		{"login error", fmt.Errorf("login required"), true},
 		{"credential error", fmt.Errorf("invalid credentials"), true},
 		{"permission error", fmt.Errorf("permission denied"), true},
 		{"access denied", fmt.Errorf("access denied"), true},
+		// The backoff state must agree with the classifier: a host-key
+		// rejection whose port carries 403 digits is not auth (issue #205).
+		{"host key rejection with 403x port", fmt.Errorf("ssh host key mismatch for [host]:4031 (got SHA256:a, want SHA256:b)"), false},
 		{"regular error", fmt.Errorf("network timeout"), false},
 		{"connection error", fmt.Errorf("connection refused"), false},
 	}

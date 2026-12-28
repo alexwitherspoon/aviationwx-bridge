@@ -493,9 +493,10 @@ func (m *Manager) syncMQTTSources(wanted map[string]config.Station) {
 		if _, running := m.mqttSources[id]; running {
 			continue
 		}
-		src := newMQTTSource(m.runCtx, st, m.mqttHandler(st), nil)
+		src := newMQTTSource(m.runCtx, st, nil, nil)
 		m.mqttSources[id] = src
 		src.status = m.boundMQTTSourceStatus(st, src)
+		src.handle = m.mqttHandler(st, src)
 		go func(id string, src *MQTTSource) {
 			if err := src.Start(); err != nil {
 				m.log.Warn("mqtt connect failed", "station", id, "error", err)
@@ -567,11 +568,25 @@ func (m *Manager) boundMQTTSourceStatus(st config.Station, src *MQTTSource) func
 }
 
 // mqttHandler returns the deliver callback for a station's subscription. It
-// thins to the global emit ceiling and forwards each fresh publish. The
+// validates each publish, thins to the global emit ceiling at dispatch time,
+// and forwards the fresh one. The source is bound so a publish that outlives
+// its source is dropped instead of spending the replacement's budget. The
 // delivery worker passes the source's postCtx through so Stop or a
 // config-change removal can abort an in-flight POST.
-func (m *Manager) mqttHandler(st config.Station) func(ctx context.Context, topic string, payload []byte, receivedAt time.Time) {
+func (m *Manager) mqttHandler(st config.Station, src *MQTTSource) func(ctx context.Context, topic string, payload []byte, receivedAt time.Time) {
 	return func(ctx context.Context, topic string, payload []byte, receivedAt time.Time) {
+		// A message can sit in the source's queue across a config change that
+		// replaces the source. After the replacement the station belongs to
+		// the new source; the old message would hit the replacement's emit
+		// budget, status, and POST path. Drop it, mirroring
+		// boundMQTTSourceStatus.
+		m.mu.Lock()
+		current := m.mqttSources[st.ID]
+		m.mu.Unlock()
+		if current != src {
+			return
+		}
+
 		// Validate before consuming the emit budget so a malformed publish does
 		// not throttle the following valid one.
 		obs, err := buildMQTTObservation(st, topic, payload, receivedAt)
@@ -592,17 +607,33 @@ func (m *Manager) mqttHandler(st config.Station) func(ctx context.Context, topic
 			return
 		}
 
-		// Thin to ≤1 Hz per station on the monotonic receive time; the wall
-		// clock can step backward on an NTP correction and would stall the gate.
+		// Thin to ≤1 Hz per station at dispatch time: the core's minimum poll
+		// interval is about when POSTs arrive there, and a message can sit
+		// behind another station's postMu hold between its receive and its
+		// dispatch. A receive-time gate passes two messages 1 s apart whose
+		// dispatches land back to back. time.Since rides the monotonic clock,
+		// so an NTP correction cannot stall the gate.
 		m.mu.Lock()
-		if last, ok := m.mqttLastEmit[st.ID]; ok && receivedAt.Sub(last) < GlobalMinPollInterval {
-			m.mu.Unlock()
+		last := m.mqttLastEmit[st.ID]
+		m.mu.Unlock()
+		if !last.IsZero() && time.Since(last) < GlobalMinPollInterval {
 			return
 		}
-		m.mqttLastEmit[st.ID] = receivedAt
-		m.mu.Unlock()
 
 		m.deliverMQTTObservation(ctx, st, obs, receivedAt.UTC())
+
+		// Record after the post attempt: the next dispatch may not start
+		// until a full interval after this one finished, so a postMu hold
+		// that delayed this dispatch cannot pack two POSTs closer together
+		// than the core's minimum poll interval. The record is skipped if
+		// the source was replaced mid-POST: the sync already deleted the
+		// budget, and a record left by the replaced source would throttle
+		// the replacement's first message for a POST that never completed.
+		m.mu.Lock()
+		if m.mqttSources[st.ID] == src {
+			m.mqttLastEmit[st.ID] = time.Now()
+		}
+		m.mu.Unlock()
 	}
 }
 

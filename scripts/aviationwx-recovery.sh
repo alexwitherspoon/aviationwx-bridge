@@ -139,11 +139,32 @@ action_switch_channel() {
     if [ ! -f "${DATA_DIR}/global.json" ]; then
         echo '{}' > "${DATA_DIR}/global.json"
     fi
-    
-    jq --arg channel "$new_channel" '.update_channel = $channel' \
-        "${DATA_DIR}/global.json" > "${DATA_DIR}/global.json.tmp"
+
+    # Edit into a temp file and replace the live config only when the edit
+    # succeeded and produced valid, non-empty JSON. A failed or empty jq
+    # output used to be moved over global.json, corrupting the one file the
+    # bridge boots from.
+    if ! jq --arg channel "$new_channel" '.update_channel = $channel' \
+        "${DATA_DIR}/global.json" > "${DATA_DIR}/global.json.tmp"; then
+        rm -f "${DATA_DIR}/global.json.tmp"
+        echo "Error: could not edit ${DATA_DIR}/global.json; left unchanged" >&2
+        return
+    fi
+    if [ ! -s "${DATA_DIR}/global.json.tmp" ] || ! jq -e . "${DATA_DIR}/global.json.tmp" > /dev/null 2>&1; then
+        rm -f "${DATA_DIR}/global.json.tmp"
+        echo "Error: edited global.json is not valid JSON; left unchanged" >&2
+        return
+    fi
     mv "${DATA_DIR}/global.json.tmp" "${DATA_DIR}/global.json"
-    
+
+    # The recovery tool runs as root; the bridge container runs as uid/gid
+    # 1000 (docker/Dockerfile). Restore ownership and the owner-only mode so
+    # the bridge can write its own config after a channel switch.
+    if ! chown 1000:1000 "${DATA_DIR}/global.json"; then
+        echo "Warning: could not set global.json ownership to uid/gid 1000" >&2
+    fi
+    chmod 0600 "${DATA_DIR}/global.json"
+
     echo "Channel switched to: $new_channel"
     echo
     read -rp "Run update now? (yes/no): " confirm

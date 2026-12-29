@@ -140,18 +140,16 @@ func (s *Service) saveStationFile(st Station) error {
 		if err := copyFile(path, backupPath); err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: could not backup station config: %v\n", err)
 		}
-		// Tighten a pre-existing file that predates the 0600 default before
-		// new credentials are written into it.
-		if err := os.Chmod(path, 0600); err != nil {
-			return fmt.Errorf("set station config permissions: %w", err)
-		}
 	}
 
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, data, 0600); err != nil {
+	// Atomic write: the temp file carries the 0600 mode, and the rename
+	// replaces any pre-existing file (including one that predates the 0600
+	// default), so no in-place chmod is needed.
+	if err := writeFileAtomicMode(path, data, 0600); err != nil {
 		return fmt.Errorf("write station config: %w", err)
 	}
 
@@ -162,14 +160,19 @@ func (s *Service) saveStationFile(st Station) error {
 	return nil
 }
 
-func (s *Service) loadStationsLocked() error {
+// loadStations reads every station file with the same isolation as the
+// camera load: invalid bytes are quarantined aside, unreadable files are
+// reported and left in place, and one bad file never drops the rest of the
+// tree (issue #201).
+func (s *Service) loadStations(problems *[]string) {
 	stationsDir := filepath.Join(s.baseDir, "stations")
 	entries, err := os.ReadDir(stationsDir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			return
 		}
-		return fmt.Errorf("read stations directory: %w", err)
+		*problems = append(*problems, fmt.Sprintf("stations/: %v", err))
+		return
 	}
 
 	for _, entry := range entries {
@@ -179,20 +182,24 @@ func (s *Service) loadStationsLocked() error {
 		stPath := filepath.Join(stationsDir, entry.Name())
 		data, err := os.ReadFile(stPath)
 		if err != nil {
-			return fmt.Errorf("read station file %s: %w", entry.Name(), err)
+			// Unreadable, not invalid: report and leave in place.
+			*problems = append(*problems, fmt.Sprintf("station file %s: %v", entry.Name(), err))
+			continue
 		}
 		var st Station
 		if err := json.Unmarshal(data, &st); err != nil {
-			return fmt.Errorf("parse station file %s: %w", entry.Name(), err)
+			quarantineBadFile(problems, stationsDir, entry.Name(), err)
+			continue
 		}
 		NormalizeStationDefaults(&st)
 		if err := ValidateStation(st); err != nil {
-			return fmt.Errorf("station file %s: %w", entry.Name(), err)
+			quarantineBadFile(problems, stationsDir, entry.Name(), err)
+			continue
 		}
 		if _, err := StationConfigPath(s.baseDir, st.ID); err != nil {
-			return fmt.Errorf("station file %s: %w", entry.Name(), err)
+			quarantineBadFile(problems, stationsDir, entry.Name(), err)
+			continue
 		}
 		s.stations[st.ID] = &st
 	}
-	return nil
 }

@@ -103,6 +103,8 @@ func (c *SFTPClient) Upload(remotePath string, data []byte) error {
 }
 
 // Interrupt closes the active SSH connection to unblock a timed-out Upload.
+// A dial stalled in the handshake is not covered here: there is no session
+// to close yet, and the dial's deadline releases it instead.
 func (c *SFTPClient) Interrupt() {
 	if sshClient := c.activeSSH.Load(); sshClient != nil {
 		_ = sshClient.Close()
@@ -135,6 +137,10 @@ func (c *SFTPClient) TestConnection() error {
 }
 
 // dial establishes a new SSH and SFTP session (not shared across concurrent Upload calls).
+// Everything past the TCP connect is bounded by the connect timeout: a
+// server that accepts the connection and then stalls the handshake used
+// to wedge dial forever, and with it the coordinator's synchronous probe
+// loop (issue #209).
 func (c *SFTPClient) dial() (*ssh.Client, *sftp.Client, error) {
 	timeout := time.Duration(c.config.TimeoutConnectSeconds) * time.Second
 	if timeout == 0 {
@@ -151,12 +157,28 @@ func (c *SFTPClient) dial() (*ssh.Client, *sftp.Client, error) {
 	}
 
 	addr := net.JoinHostPort(c.config.Host, strconv.Itoa(c.config.Port))
-	sshClient, err := ssh.Dial("tcp", addr, sshConfig)
+	conn, err := net.DialTimeout("tcp", addr, timeout)
 	if err != nil {
 		return nil, nil, fmt.Errorf("ssh dial: %w", err)
 	}
 
+	// ClientConfig.Timeout bounds only the TCP connect above. Key exchange,
+	// auth, and the SFTP subsystem open run under this deadline instead.
+	// The session itself is unbounded once established: Upload deadlines
+	// and Interrupt govern the transfer.
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+
+	sshConn, chans, reqs, err := ssh.NewClientConn(conn, addr, sshConfig)
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("ssh handshake: %w", err)
+	}
+	sshClient := ssh.NewClient(sshConn, chans, reqs)
+
 	sftpClient, err := sftp.NewClient(sshClient)
+	// Clear the deadline either way: on success the session runs without
+	// one, on failure the client below is closed.
+	_ = conn.SetDeadline(time.Time{})
 	if err != nil {
 		_ = sshClient.Close()
 		return nil, nil, fmt.Errorf("sftp session: %w", err)

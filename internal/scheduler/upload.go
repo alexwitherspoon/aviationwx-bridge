@@ -29,7 +29,7 @@ type UploadWorker struct {
 
 	// Concurrent upload configuration
 	maxConcurrent      int // Max concurrent uploads (scheduling limit; default: 2)
-	workerCount        int // Goroutines in the pool (>= maxConcurrent when limit is lowered)
+	workerCount        int // Pool size reserved under poolMu (>= maxConcurrent when limit is lowered)
 	workChan           chan uploadTask
 	poolWG             sync.WaitGroup
 	poolMu             sync.Mutex // Serializes initial pool setup and SetMaxConcurrent spawns
@@ -198,6 +198,9 @@ const maxConcurrentUploadsCap = 10
 
 // SetMaxConcurrent updates the scheduling limit and spawns more worker goroutines when the limit increases.
 // Lowering the limit does not stop existing goroutines; they remain idle until the limit rises again.
+// The target count is reserved under poolMu before any goroutine spawns, so
+// concurrent raises cannot read the same count, stack overlapping
+// complements, and push the pool above the cap (issue #243).
 func (w *UploadWorker) SetMaxConcurrent(n int) {
 	if n < 1 {
 		n = 1
@@ -213,6 +216,14 @@ func (w *UploadWorker) SetMaxConcurrent(n int) {
 	w.poolMu.Lock()
 	wc := w.workChan
 	cnt := w.workerCount
+	if wc != nil && n > cnt {
+		// Reserve the target count now: a concurrent caller that wins the
+		// lock next sees the reservation and takes only the difference, or
+		// none. Worker IDs stay unique because each caller derives them
+		// from the count it observed under the same lock hold.
+		w.workerCount = n
+	}
+	target := w.workerCount
 	w.poolMu.Unlock()
 
 	if wc == nil || n <= cnt {
@@ -229,15 +240,10 @@ func (w *UploadWorker) SetMaxConcurrent(n int) {
 		}(workerID)
 	}
 
-	w.poolMu.Lock()
-	w.workerCount += additional
-	workers := w.workerCount
-	w.poolMu.Unlock()
-
 	w.logger.Info("Upload worker concurrency increased",
 		"max_concurrent", n,
 		"workers_added", additional,
-		"worker_count", workers)
+		"worker_count", target)
 }
 
 // SetUploader replaces the SFTP client for a camera (e.g. after global timeout defaults change).

@@ -214,6 +214,7 @@ func (s *Server) setupRoutes() {
 	// API routes (require auth)
 	s.mux.HandleFunc("/api/status", s.authMiddleware(s.handleStatus))
 	s.mux.HandleFunc("/api/config", s.authMiddleware(s.handleConfig))
+	s.mux.HandleFunc("/api/password", s.authMiddleware(s.handlePassword))
 	s.mux.HandleFunc("/api/cameras", s.authMiddleware(s.handleCameras))
 	s.mux.HandleFunc("/api/cameras/", s.authMiddleware(s.handleCamera))
 	s.mux.HandleFunc("/api/stations", s.authMiddleware(s.handleStations))
@@ -516,21 +517,14 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "web_console.username cannot contain ':'", http.StatusBadRequest)
 				return
 			}
-			// Validate against the trimmed value so a variant like " aviationwx " cannot slip
-			// past the default check and reopen the forced-change gate, and a
-			// whitespace-only value is rejected rather than read as an omitted password.
-			// The stored password keeps the entered bytes: the login form sends it
-			// untrimmed, so trimming here would lock the operator out of a password
-			// they set with surrounding spaces.
-			rawPassword := updates.WebConsole.Password
-			trimmed := strings.TrimSpace(rawPassword)
-			if rawPassword != "" && trimmed == "" {
-				http.Error(w, "web_console.password cannot be only whitespace", http.StatusBadRequest)
-				return
-			}
-			if trimmed == "aviationwx" {
-				http.Error(w, "web_console.password must differ from the default", http.StatusBadRequest)
-				return
+			// A PUT that carries a password is setting a genuinely new one; the
+			// dedicated endpoint enforces the same rules, so both live or fail
+			// together. An empty password means "keep the current value".
+			if updates.WebConsole.Password != "" {
+				if err := validateNewConsolePassword(updates.WebConsole.Password); err != nil {
+					http.Error(w, "web_console."+err.Error(), http.StatusBadRequest)
+					return
+				}
 			}
 		}
 

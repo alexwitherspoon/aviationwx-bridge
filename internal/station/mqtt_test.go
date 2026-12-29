@@ -322,6 +322,16 @@ func TestMQTTOfflineDeliveryKeepsConnectivityError(t *testing.T) {
 	// Unconfigured poster keeps the test on the status path only: no POST.
 	mgr := NewManager(ManagerConfig{ConfigService: svc, Poster: &fakePoster{}})
 
+	// The deliver handler is bound to its source (issue #227) and drops a
+	// message once the station no longer maps to it. Register a source so the
+	// identity check passes and the payload path below is genuinely exercised
+	// rather than short-circuited by the replacement drop.
+	mgr.mu.Lock()
+	src := newMQTTSource(mgr.runCtx, st, nil, nil)
+	mgr.mqttSources[st.ID] = src
+	mgr.mu.Unlock()
+	defer src.Stop()
+
 	status := func() StationStatus {
 		for _, s := range mgr.StatusSnapshot() {
 			if s.ID == st.ID {
@@ -376,7 +386,7 @@ func TestMQTTOfflineDeliveryKeepsConnectivityError(t *testing.T) {
 		s.LastPollError = "mqtt: broker connection lost"
 		s.LastPollAt = sentinel
 	})
-	mgr.mqttHandler(st)(context.Background(), "weather/t", []byte("not-json"), now)
+	mgr.mqttHandler(st, src)(context.Background(), "weather/t", []byte("not-json"), now)
 	s = status()
 	if s.LANOK {
 		t.Fatal("offline malformed payload flipped the source online")

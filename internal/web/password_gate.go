@@ -40,6 +40,38 @@ func validateNewConsolePassword(password string) error {
 	return nil
 }
 
+// passwordGateMiddleware enforces the server-side half of the forced password
+// change (#237): while the shipped default password is in use, the console is
+// read-only. Every authenticated non-GET/HEAD /api/* call is rejected with a
+// machine-readable 403, except PUT /api/password, which is registered without
+// this gate so the operator can always set a real password. Reads stay open so
+// the console can render the change prompt.
+//
+// The gate runs after authentication: a caller with bad credentials still gets
+// a 401, and a valid credential never trips the login throttle through a 403.
+func (s *Server) passwordGateMiddleware(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead &&
+			s.configService.PasswordIsDefault() {
+			writePasswordGateRejected(w)
+			return
+		}
+		next(w, r)
+	}
+}
+
+// writePasswordGateRejected answers a gated state change. The code field is
+// machine-readable; the error string is what the console surfaces to the
+// operator.
+func writePasswordGateRejected(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusForbidden)
+	json.NewEncoder(w).Encode(map[string]string{
+		"error": "console password is still the default; set a new password before making changes",
+		"code":  "console_password_default",
+	})
+}
+
 // handlePassword sets the console password and nothing else: the server owns
 // hashing, the legacy plaintext field is cleared, and username, port, and
 // enabled survive untouched. It exists so the forced first-use change has a

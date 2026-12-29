@@ -211,28 +211,31 @@ func NewServer(cfg ServerConfig) *Server {
 }
 
 func (s *Server) setupRoutes() {
-	// API routes (require auth)
-	s.mux.HandleFunc("/api/status", s.authMiddleware(s.handleStatus))
-	s.mux.HandleFunc("/api/config", s.authMiddleware(s.handleConfig))
+	// API routes (require auth, and state changes require a real password:
+	// see gatedAPI and #237)
+	s.mux.HandleFunc("/api/status", s.gatedAPI(s.handleStatus))
+	s.mux.HandleFunc("/api/config", s.gatedAPI(s.handleConfig))
+	// The password endpoint is the gate's escape hatch: registered with auth
+	// only, so the forced first-use change works while the default is in use.
 	s.mux.HandleFunc("/api/password", s.authMiddleware(s.handlePassword))
-	s.mux.HandleFunc("/api/cameras", s.authMiddleware(s.handleCameras))
-	s.mux.HandleFunc("/api/cameras/", s.authMiddleware(s.handleCamera))
-	s.mux.HandleFunc("/api/stations", s.authMiddleware(s.handleStations))
-	s.mux.HandleFunc("/api/stations/", s.authMiddleware(s.handleStation))
-	s.mux.HandleFunc("/api/time", s.authMiddleware(s.handleTime))
-	s.mux.HandleFunc("/api/test/camera", s.authMiddleware(s.handleTestCamera))
-	s.mux.HandleFunc("/api/test/upload", s.authMiddleware(s.handleTestUpload))
-	s.mux.HandleFunc("/api/test/api-bootstrap", s.authMiddleware(s.handleTestAPIBootstrap))
-	s.mux.HandleFunc("/api/test/api-health", s.authMiddleware(s.handleTestAPIHealth))
-	s.mux.HandleFunc("/api/test/station-poll", s.authMiddleware(s.handleTestStationPoll))
-	s.mux.HandleFunc("/api/test/station-discover", s.authMiddleware(s.handleTestStationDiscover))
-	s.mux.HandleFunc("/api/upload/ssh-host-keys", s.authMiddleware(s.handleUploadSSHHostKeys))
-	s.mux.HandleFunc("/api/update", s.authMiddleware(s.handleUpdate))
+	s.mux.HandleFunc("/api/cameras", s.gatedAPI(s.handleCameras))
+	s.mux.HandleFunc("/api/cameras/", s.gatedAPI(s.handleCamera))
+	s.mux.HandleFunc("/api/stations", s.gatedAPI(s.handleStations))
+	s.mux.HandleFunc("/api/stations/", s.gatedAPI(s.handleStation))
+	s.mux.HandleFunc("/api/time", s.gatedAPI(s.handleTime))
+	s.mux.HandleFunc("/api/test/camera", s.gatedAPI(s.handleTestCamera))
+	s.mux.HandleFunc("/api/test/upload", s.gatedAPI(s.handleTestUpload))
+	s.mux.HandleFunc("/api/test/api-bootstrap", s.gatedAPI(s.handleTestAPIBootstrap))
+	s.mux.HandleFunc("/api/test/api-health", s.gatedAPI(s.handleTestAPIHealth))
+	s.mux.HandleFunc("/api/test/station-poll", s.gatedAPI(s.handleTestStationPoll))
+	s.mux.HandleFunc("/api/test/station-discover", s.gatedAPI(s.handleTestStationDiscover))
+	s.mux.HandleFunc("/api/upload/ssh-host-keys", s.gatedAPI(s.handleUploadSSHHostKeys))
+	s.mux.HandleFunc("/api/update", s.gatedAPI(s.handleUpdate))
 
 	// Health check (no auth)
 	s.mux.HandleFunc("/healthz", s.handleHealthz)
 	s.mux.HandleFunc("/readyz", s.handleReadyz)
-	s.mux.HandleFunc("/api/logs", s.authMiddleware(http.HandlerFunc(s.handleLogs)))
+	s.mux.HandleFunc("/api/logs", s.gatedAPI(s.handleLogs))
 
 	// Static files (require auth except for login assets)
 	staticFS, _ := fs.Sub(staticFiles, "static")
@@ -397,6 +400,16 @@ func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r)
 	}
+}
+
+// gatedAPI wires an authenticated API handler with the default-password gate
+// (#237): credentials are checked first (401), then the gate rejects state
+// changes while the shipped default password is in use (403). Ordering lives
+// here so every API route composes the same way. PUT /api/password is the
+// exception: it is registered with authMiddleware only, because it is the
+// gate's escape hatch.
+func (s *Server) gatedAPI(h http.HandlerFunc) http.HandlerFunc {
+	return s.authMiddleware(s.passwordGateMiddleware(h))
 }
 
 func (s *Server) staticMiddleware(fileServer http.Handler) http.HandlerFunc {

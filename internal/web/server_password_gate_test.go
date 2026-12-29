@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -9,10 +10,14 @@ import (
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/config"
 )
 
-// Console password endpoint (#237): PUT /api/password is the forced-change
-// escape hatch, the one state-changing call that must work while the shipped
-// default password is in use. These tests cover its validation rules and its
-// single-field write semantics.
+// Server-side forced password gate (#237): while the shipped default password
+// is in use, the console is read-only except for the password change itself.
+// The tests here encode the acceptance criteria from #237:
+//
+//   - With the default password in effect, a state-changing request is
+//     rejected server-side with a machine-readable error.
+//   - After a real password is set, the same call succeeds.
+//   - Reads stay open so the console can render the change prompt.
 
 // testServerWithDefaultPassword builds a server on a fresh config: no console
 // password has ever been set, so PasswordIsDefault() is true and the gate is
@@ -44,6 +49,162 @@ func gateRequest(method, target, body string) *http.Request {
 	r.SetBasicAuth("admin", "aviationwx")
 	r.Header.Set("Content-Type", "application/json")
 	return r
+}
+
+// TestPasswordGateRejectsStateChangesWhileDefault covers acceptance criterion 1:
+// every state-changing call is refused server-side while the default is in use,
+// with a machine-readable error the console can surface. The route list
+// includes the state-changing endpoints that do not look like it: PUT /api/time
+// (timezone) and POST /api/upload/ssh-host-keys (roster refresh).
+func TestPasswordGateRejectsStateChangesWhileDefault(t *testing.T) {
+	server := testServerWithDefaultPassword(t, ServerConfig{})
+	cases := []struct {
+		name   string
+		method string
+		target string
+		body   string
+	}{
+		{"config put", http.MethodPut, "/api/config", `{"timezone":"America/Los_Angeles"}`},
+		{"camera add", http.MethodPost, "/api/cameras", `{}`},
+		{"camera delete", http.MethodDelete, "/api/cameras/some-cam", ""},
+		{"timezone put", http.MethodPut, "/api/time", `{"timezone":"America/Los_Angeles"}`},
+		{"station add", http.MethodPost, "/api/stations", `{}`},
+		{"update trigger", http.MethodPost, "/api/update", ""},
+		{"host key refresh", http.MethodPost, "/api/upload/ssh-host-keys", ""},
+		{"test camera", http.MethodPost, "/api/test/camera", `{}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			server.GetMux().ServeHTTP(w, gateRequest(tc.method, tc.target, tc.body))
+			if w.Code != http.StatusForbidden {
+				t.Fatalf("status = %d body=%s, want 403", w.Code, w.Body.String())
+			}
+			var out map[string]string
+			if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+				t.Fatalf("error body is not JSON: %v (%s)", err, w.Body.String())
+			}
+			if out["code"] != "console_password_default" {
+				t.Errorf("code = %q, want console_password_default", out["code"])
+			}
+			if out["error"] == "" {
+				t.Error("error message is empty; the console surfaces this string")
+			}
+		})
+	}
+}
+
+// TestPasswordGateAllowsReadsWhileDefault covers the read side of the fix
+// direction: status and config reads stay open so the console can render the
+// change prompt.
+func TestPasswordGateAllowsReadsWhileDefault(t *testing.T) {
+	server := testServerWithDefaultPassword(t, ServerConfig{})
+	for _, target := range []string{
+		"/api/status", "/api/config", "/api/time", "/api/cameras", "/api/stations",
+	} {
+		t.Run(target, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			server.GetMux().ServeHTTP(w, gateRequest(http.MethodGet, target, ""))
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d body=%s, want 200", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+// TestHealthEndpointsNotGated ensures the gate leaves the unauthenticated
+// health endpoints alone.
+func TestHealthEndpointsNotGated(t *testing.T) {
+	server := testServerWithDefaultPassword(t, ServerConfig{})
+	for _, target := range []string{"/healthz", "/readyz"} {
+		t.Run(target, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			server.GetMux().ServeHTTP(w, httptest.NewRequest(http.MethodGet, target, nil))
+			if w.Code == http.StatusForbidden {
+				t.Fatalf("status = %d, health endpoint must not be gated", w.Code)
+			}
+		})
+	}
+}
+
+// TestPasswordGateFollowsLegacyPlaintextDefault ensures the gate follows the
+// PasswordIsDefault predicate, not just the hashed path: an install carrying
+// the legacy plaintext default is gated too.
+func TestPasswordGateFollowsLegacyPlaintextDefault(t *testing.T) {
+	server := testServerWithDefaultPassword(t, ServerConfig{})
+	err := server.configService.UpdateGlobal(func(g *config.GlobalSettings) error {
+		g.WebConsole = &config.WebConsole{Enabled: true, Password: "aviationwx"}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateGlobal: %v", err)
+	}
+	if !server.configService.PasswordIsDefault() {
+		t.Fatal("legacy plaintext default should report PasswordIsDefault true")
+	}
+	w := httptest.NewRecorder()
+	server.GetMux().ServeHTTP(w, gateRequest(http.MethodPut, "/api/time", `{"timezone":"America/Los_Angeles"}`))
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("status = %d body=%s, want 403 for legacy plaintext default", w.Code, w.Body.String())
+	}
+}
+
+// TestPasswordEndpointSetsPasswordAndOpensGate covers acceptance criterion 2:
+// the password change works while the default is in use, and after it the same
+// state change that was gated succeeds.
+func TestPasswordEndpointSetsPasswordAndOpensGate(t *testing.T) {
+	server := testServerWithDefaultPassword(t, ServerConfig{})
+
+	// Before: a state change is gated.
+	w := httptest.NewRecorder()
+	server.GetMux().ServeHTTP(w, gateRequest(http.MethodPut, "/api/time", `{"timezone":"America/Los_Angeles"}`))
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("pre-change status = %d body=%s, want 403", w.Code, w.Body.String())
+	}
+
+	// The escape hatch: set the password with the default credential.
+	w = httptest.NewRecorder()
+	server.GetMux().ServeHTTP(w, gateRequest(http.MethodPut, "/api/password", `{"password":"new-secret-pass"}`))
+	if w.Code != http.StatusOK {
+		t.Fatalf("password set status = %d body=%s, want 200", w.Code, w.Body.String())
+	}
+
+	// The predicate flips.
+	if server.configService.PasswordIsDefault() {
+		t.Fatal("PasswordIsDefault still true after setting a real password")
+	}
+
+	// The new credential authenticates; the default no longer does.
+	w = httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	req.SetBasicAuth("admin", "new-secret-pass")
+	server.GetMux().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status with new password = %d body=%s, want 200", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	server.GetMux().ServeHTTP(w, gateRequest(http.MethodGet, "/api/status", ""))
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("status with default password = %d, want 401", w.Code)
+	}
+
+	// The same state change that was gated now succeeds.
+	w = httptest.NewRecorder()
+	req = gateRequest(http.MethodPut, "/api/time", `{"timezone":"America/Los_Angeles"}`)
+	req.SetBasicAuth("admin", "new-secret-pass")
+	server.GetMux().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("post-change timezone put = %d body=%s, want 200", w.Code, w.Body.String())
+	}
+
+	// The hash is stored and the legacy plaintext field stays empty.
+	global := server.configService.GetGlobal()
+	if global.WebConsole == nil || global.WebConsole.PasswordHash == "" {
+		t.Fatal("expected a stored password hash")
+	}
+	if global.WebConsole.Password != "" {
+		t.Errorf("legacy Password field = %q, want empty", global.WebConsole.Password)
+	}
 }
 
 // TestPasswordEndpointValidation covers the rejection paths: the endpoint must

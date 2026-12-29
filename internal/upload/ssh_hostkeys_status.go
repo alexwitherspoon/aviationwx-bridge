@@ -95,14 +95,22 @@ func ProbeSSHHostKeyFingerprint(host string, port int, timeout time.Duration) (s
 			fingerprint = ssh.FingerprintSHA256(key)
 			return errHostKeyProbeAbort
 		},
-		Timeout: timeout,
 	}
 
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
-	client, err := ssh.Dial("tcp", addr, sshConfig)
-	if client != nil {
-		_ = client.Close()
+	conn, err := net.DialTimeout("tcp", addr, timeout)
+	if err != nil {
+		return "", err
 	}
+	// ClientConfig.Timeout only bounds the TCP connect, so a server that
+	// accepts the connection and then stalls the SSH handshake would block
+	// here forever. Bound the handshake with a deadline on the conn. The
+	// callback aborts as soon as it reads the fingerprint, so the deadline
+	// covers waiting for the server to speak and nothing else. NewClientConn
+	// closes the conn on the error path the abort produces, so there is no
+	// session to keep and no deadline to clear.
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	_, _, _, err = ssh.NewClientConn(conn, addr, sshConfig)
 	if fingerprint != "" {
 		return fingerprint, nil
 	}

@@ -1469,19 +1469,46 @@ func (b *Bridge) buildAPIHealthRequest() bridgeapi.HealthRequest {
 	if len(cameras) > 0 {
 		camStatus := bridgeapi.StatusOperational
 		uploadStatus := bridgeapi.StatusOperational
+		var startFailures []map[string]interface{}
 		if b.orchestrator != nil {
 			orch := b.orchestrator.GetStatus()
+			held := make(map[string]bool, len(orch.CameraStats))
 			for _, cs := range orch.CameraStats {
+				held[cs.CameraID] = true
 				if cs.IsBackingOff || cs.LastError != nil {
 					camStatus = bridgeapi.StatusDegraded
-					break
 				}
 			}
 			if orch.UploadStats.UploadsFailed > 0 {
 				uploadStatus = bridgeapi.StatusDegraded
 			}
+			// A camera that fails to start is never held by the
+			// orchestrator, so CameraStats stays clean for it while the
+			// inventory in the same report lists it as enabled (issue
+			// #207). addCamera records the failure on the worker status;
+			// surface it here so the subsystem does not contradict the
+			// inventory. A camera that is mid-add has no LastError yet, so
+			// the in-progress window does not flap the subsystem.
+			b.workerStatusMu.RLock()
+			for _, cam := range cameras {
+				if !cam.Enabled || held[cam.ID] {
+					continue
+				}
+				if st, ok := b.cameraWorkerStatus[cam.ID]; ok && !st.Running && st.LastError != "" {
+					camStatus = bridgeapi.StatusDegraded
+					startFailures = append(startFailures, map[string]interface{}{
+						"id":    cam.ID,
+						"error": st.LastError,
+					})
+				}
+			}
+			b.workerStatusMu.RUnlock()
 		}
-		subsystems["cameras"] = bridgeapi.SubsystemHealth{Status: camStatus}
+		camerasSubsystem := bridgeapi.SubsystemHealth{Status: camStatus}
+		if len(startFailures) > 0 {
+			camerasSubsystem.Detail = map[string]interface{}{"start_failures": startFailures}
+		}
+		subsystems["cameras"] = camerasSubsystem
 		subsystems["upload"] = bridgeapi.SubsystemHealth{Status: uploadStatus}
 	}
 	if b.stationManager != nil {

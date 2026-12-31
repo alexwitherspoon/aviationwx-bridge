@@ -110,13 +110,21 @@ func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.configService.UpdateGlobal(func(g *config.GlobalSettings) error {
-		if g.WebConsole == nil {
-			g.WebConsole = &config.WebConsole{}
+		// UpdateGlobal shallow-copies the settings struct, so g.WebConsole here
+		// is the live section: mutating it in place would swap the active
+		// credential even when the save fails, leaving this handler answering
+		// 500 over a change that only exists in memory. Build a copy, change
+		// only the password fields, and swap the pointer instead, so a failed
+		// save leaves the live credential and the disk untouched. Same field
+		// handling as the set-web-password CLI: store the hash, drop any legacy
+		// plaintext, keep the rest of the section.
+		wc := config.WebConsole{}
+		if g.WebConsole != nil {
+			wc = *g.WebConsole
 		}
-		// Same field handling as the set-web-password CLI: store the hash, drop
-		// any legacy plaintext, leave the rest of the section alone.
-		g.WebConsole.PasswordHash = string(h)
-		g.WebConsole.Password = ""
+		wc.PasswordHash = string(h)
+		wc.Password = ""
+		g.WebConsole = &wc
 		return nil
 	}); err != nil {
 		http.Error(w, "Failed to save password: "+err.Error(), http.StatusInternalServerError)

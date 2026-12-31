@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/config"
@@ -300,4 +301,78 @@ func TestPasswordEndpointPreservesOtherFields(t *testing.T) {
 	if wc.PasswordHash == "" {
 		t.Error("password hash missing")
 	}
+}
+
+// TestPasswordEndpointFailedSaveKeepsCredential pins the escape hatch's failure
+// path: when the save fails, the live credential must not change. Removing the
+// config directory makes the atomic write fail, since its temp file is created
+// in the target directory; that works whether or not the test runs as root,
+// where a read-only directory would not block the write.
+func TestPasswordEndpointFailedSaveKeepsCredential(t *testing.T) {
+	t.Run("default stays armed", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		svc, err := config.NewService(tmpDir)
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		server := NewServer(ServerConfig{
+			ConfigService: svc,
+			GetStatus:     func() interface{} { return map[string]interface{}{"status": "ok"} },
+		})
+		if err := os.RemoveAll(tmpDir); err != nil {
+			t.Fatalf("RemoveAll: %v", err)
+		}
+
+		w := httptest.NewRecorder()
+		server.GetMux().ServeHTTP(w, gateRequest(http.MethodPut, "/api/password", `{"password":"new-secret-pass"}`))
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("failed-save status = %d body=%s, want 500", w.Code, w.Body.String())
+		}
+		if !svc.PasswordIsDefault() {
+			t.Fatal("failed save flipped PasswordIsDefault: the gate would disarm on a change that never landed")
+		}
+		if !svc.VerifyWebCredentials("admin", "aviationwx") {
+			t.Fatal("failed save changed the live credential: the default no longer authenticates")
+		}
+	})
+
+	t.Run("old credential keeps authenticating", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		svc, err := config.NewService(tmpDir)
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		// Move off the default while the directory is still intact.
+		if err := svc.UpdateGlobal(func(g *config.GlobalSettings) error {
+			g.WebConsole = &config.WebConsole{Enabled: true, Password: "old-secret"}
+			return nil
+		}); err != nil {
+			t.Fatalf("UpdateGlobal: %v", err)
+		}
+		server := NewServer(ServerConfig{
+			ConfigService: svc,
+			GetStatus:     func() interface{} { return map[string]interface{}{"status": "ok"} },
+		})
+		if err := os.RemoveAll(tmpDir); err != nil {
+			t.Fatalf("RemoveAll: %v", err)
+		}
+
+		w := httptest.NewRecorder()
+		req := gateRequest(http.MethodPut, "/api/password", `{"password":"new-secret-pass"}`)
+		req.SetBasicAuth("admin", "old-secret")
+		server.GetMux().ServeHTTP(w, req)
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("failed-save status = %d body=%s, want 500", w.Code, w.Body.String())
+		}
+		if !svc.VerifyWebCredentials("admin", "old-secret") {
+			t.Fatal("failed save changed the live credential: the old password no longer authenticates")
+		}
+		if svc.VerifyWebCredentials("admin", "new-secret-pass") {
+			t.Fatal("a rejected password must not authenticate after a failed save")
+		}
+		wc := svc.GetGlobal().WebConsole
+		if wc == nil || wc.Password != "old-secret" || wc.PasswordHash != "" {
+			t.Errorf("live web_console changed after a failed save: %+v", wc)
+		}
+	})
 }

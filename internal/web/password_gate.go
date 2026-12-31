@@ -3,6 +3,7 @@ package web
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -15,6 +16,11 @@ import (
 // to. The forced-change gate keys off config.Service.PasswordIsDefault; this
 // constant is the validation-side spelling of the same value.
 const defaultConsolePassword = "aviationwx"
+
+// maxConsolePasswordBytes is bcrypt's hard limit: GenerateFromPassword fails
+// with ErrPasswordTooLong above it. x/crypto does not export the value, so it
+// is spelled out here.
+const maxConsolePasswordBytes = 72
 
 // validateNewConsolePassword enforces the rules a genuinely new console
 // password must satisfy: present, not whitespace-only, and different from the
@@ -36,6 +42,13 @@ func validateNewConsolePassword(password string) error {
 	}
 	if trimmed == defaultConsolePassword {
 		return errors.New("password must differ from the default")
+	}
+	// bcrypt rejects passwords longer than 72 bytes. Refuse up front with a
+	// message the operator can act on instead of letting the hash call fail.
+	// The entered bytes are what get stored and hashed, so surrounding spaces
+	// count toward the limit.
+	if len(password) > maxConsolePasswordBytes {
+		return fmt.Errorf("password must be %d bytes or fewer", maxConsolePasswordBytes)
 	}
 	return nil
 }

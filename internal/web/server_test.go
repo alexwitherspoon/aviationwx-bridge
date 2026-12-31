@@ -387,6 +387,28 @@ func TestConfigPutWebConsoleRejectsDefaultPassword(t *testing.T) {
 	}
 }
 
+func TestConfigPutWebConsoleRejectsOverlongPassword(t *testing.T) {
+	server := testServerWithAuth(t, ServerConfig{})
+	user := server.configService.GetWebUsername()
+	pass := server.configService.GetWebPassword()
+
+	// bcrypt caps passwords at 72 bytes. The shared validator refuses the
+	// overlong value with a 400 that names the limit, same as the dedicated
+	// password endpoint.
+	body := fmt.Sprintf(`{"web_console":{"enabled":true,"password":%q}}`, strings.Repeat("a", 73))
+	req := httptest.NewRequest(http.MethodPut, "/api/config", bytes.NewBufferString(body))
+	req.SetBasicAuth(user, pass)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	server.GetMux().ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("PUT status = %d body=%s, want 400", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "72") {
+		t.Errorf("400 body should name the limit: %s", w.Body.String())
+	}
+}
+
 func TestConfigPutWebConsolePreservesPasswordBytes(t *testing.T) {
 	server := testServerWithAuth(t, ServerConfig{})
 	user := server.configService.GetWebUsername()

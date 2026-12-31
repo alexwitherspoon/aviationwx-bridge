@@ -3,9 +3,11 @@ package web
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/config"
@@ -375,4 +377,32 @@ func TestPasswordEndpointFailedSaveKeepsCredential(t *testing.T) {
 			t.Errorf("live web_console changed after a failed save: %+v", wc)
 		}
 	})
+}
+
+// TestPasswordEndpointLengthLimit pins bcrypt's 72-byte boundary at the API:
+// exactly 72 bytes set the password, 73 bytes are refused with a 400 that names
+// the limit. The entered bytes are what get hashed, so the check measures the
+// raw value.
+func TestPasswordEndpointLengthLimit(t *testing.T) {
+	server := testServerWithDefaultPassword(t, ServerConfig{})
+
+	w := httptest.NewRecorder()
+	server.GetMux().ServeHTTP(w, gateRequest(http.MethodPut, "/api/password",
+		fmt.Sprintf(`{"password":%q}`, strings.Repeat("a", 73))))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("73-byte status = %d body=%s, want 400", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "72") {
+		t.Errorf("400 body should name the limit: %s", w.Body.String())
+	}
+
+	w = httptest.NewRecorder()
+	server.GetMux().ServeHTTP(w, gateRequest(http.MethodPut, "/api/password",
+		fmt.Sprintf(`{"password":%q}`, strings.Repeat("a", 72))))
+	if w.Code != http.StatusOK {
+		t.Fatalf("72-byte status = %d body=%s, want 200", w.Code, w.Body.String())
+	}
+	if server.configService.PasswordIsDefault() {
+		t.Fatal("PasswordIsDefault still true after setting a 72-byte password")
+	}
 }

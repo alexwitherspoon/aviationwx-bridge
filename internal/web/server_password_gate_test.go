@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/config"
+	"github.com/alexwitherspoon/aviationwx-bridge/internal/logger"
 )
 
 // Server-side forced password gate (#237): while the shipped default password
@@ -405,4 +406,26 @@ func TestPasswordEndpointLengthLimit(t *testing.T) {
 	if server.configService.PasswordIsDefault() {
 		t.Fatal("PasswordIsDefault still true after setting a 72-byte password")
 	}
+}
+
+// TestPasswordGateLogsRejections ensures the gate's rejections are visible in
+// the server log, matching how failed logins are logged. The logger keeps a
+// ring buffer the web UI reads; the rejection should be among the recent
+// entries with the request's method and path.
+func TestPasswordGateLogsRejections(t *testing.T) {
+	server := testServerWithDefaultPassword(t, ServerConfig{})
+	w := httptest.NewRecorder()
+	server.GetMux().ServeHTTP(w, gateRequest(http.MethodPut, "/api/time", `{"timezone":"America/Los_Angeles"}`))
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", w.Code)
+	}
+	for _, entry := range logger.GetRecentLogs(10) {
+		if entry.Message == "state change rejected while console password is default" {
+			if entry.Attrs["path"] != "/api/time" {
+				t.Errorf("logged path = %v, want /api/time", entry.Attrs["path"])
+			}
+			return
+		}
+	}
+	t.Fatal("gate rejection was not logged")
 }

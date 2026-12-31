@@ -66,6 +66,13 @@ func (s *Server) passwordGateMiddleware(next http.HandlerFunc) http.HandlerFunc 
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead &&
 			s.configService.PasswordIsDefault() {
+			// Failed logins are logged in checkAuth; a rejected state change is
+			// the same kind of event and gets the same treatment, so an operator
+			// debugging a 403 has something in the server log. The method and
+			// path are caller-supplied, so control characters are stripped.
+			s.log.Warn("state change rejected while console password is default",
+				"method", sanitizeLogValue(r.Method), "path", sanitizeLogValue(r.URL.Path),
+				"remote", remoteIP(r.RemoteAddr))
 			writePasswordGateRejected(w)
 			return
 		}

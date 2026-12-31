@@ -264,8 +264,8 @@ function logout() {
     window.location.reload();
 }
 
-/** Build the web_console PUT payload for a password change. Shared by the settings
- *  form and the forced first-use change so both stay in lockstep. */
+/** Build the web_console PUT payload for the settings-form password save. The
+ *  forced first-use change posts to /api/password instead (#237). */
 function buildWebConsolePayload(password) {
     const wc = { ...((config && config.web_console) || {}) };
     delete wc.username; // The password form must not rewrite the username.
@@ -339,17 +339,13 @@ async function saveForcedPassword(event) {
         showForcePasswordError('Choose a password other than the default');
         return;
     }
-    if (!config) {
-        await loadConfig();
-    }
-    if (!config) {
-        showForcePasswordError('Unable to load settings. Refresh the page and try again.');
-        return;
-    }
+    // PUT /api/password is the gate's escape hatch (#237): it writes only the
+    // password, so the forced change cannot touch the rest of the config. The
+    // server enforces the same rules this form pre-checks.
     try {
-        await api('/config', {
+        await api('/password', {
             method: 'PUT',
-            body: JSON.stringify({ web_console: buildWebConsolePayload(password) }),
+            body: JSON.stringify({ password }),
         });
         document.getElementById('forcePassword').value = '';
         document.getElementById('forcePasswordConfirm').value = '';

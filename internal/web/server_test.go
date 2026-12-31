@@ -28,6 +28,7 @@ func TestTimezoneUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create config service: %v", err)
 	}
+	setTestPassword(t, svc)
 
 	server := NewServer(ServerConfig{
 		ConfigService: svc,
@@ -71,6 +72,7 @@ func TestConfigPutTopLevelFields(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
+	setTestPassword(t, svc)
 
 	server := NewServer(ServerConfig{
 		ConfigService: svc,
@@ -385,6 +387,28 @@ func TestConfigPutWebConsoleRejectsDefaultPassword(t *testing.T) {
 	}
 }
 
+func TestConfigPutWebConsoleRejectsOverlongPassword(t *testing.T) {
+	server := testServerWithAuth(t, ServerConfig{})
+	user := server.configService.GetWebUsername()
+	pass := server.configService.GetWebPassword()
+
+	// bcrypt caps passwords at 72 bytes. The shared validator refuses the
+	// overlong value with a 400 that names the limit, same as the dedicated
+	// password endpoint.
+	body := fmt.Sprintf(`{"web_console":{"enabled":true,"password":%q}}`, strings.Repeat("a", 73))
+	req := httptest.NewRequest(http.MethodPut, "/api/config", bytes.NewBufferString(body))
+	req.SetBasicAuth(user, pass)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	server.GetMux().ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("PUT status = %d body=%s, want 400", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "72") {
+		t.Errorf("400 body should name the limit: %s", w.Body.String())
+	}
+}
+
 func TestConfigPutWebConsolePreservesPasswordBytes(t *testing.T) {
 	server := testServerWithAuth(t, ServerConfig{})
 	user := server.configService.GetWebUsername()
@@ -549,6 +573,7 @@ func TestTimePutThenPartialConfigPutPreservesTimezone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
+	setTestPassword(t, svc)
 	if svc.GetGlobal().Timezone != "UTC" {
 		t.Fatalf("precondition: default timezone UTC, got %q", svc.GetGlobal().Timezone)
 	}
@@ -824,6 +849,7 @@ func TestConfigPutMaxConcurrentCapturesZeroClearsExplicit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
+	setTestPassword(t, svc)
 	server := NewServer(ServerConfig{
 		ConfigService: svc,
 		GetStatus: func() interface{} {
@@ -870,6 +896,7 @@ func TestAddCamera_NormalizesCameraType(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	setTestPassword(t, svc)
 	server := NewServer(ServerConfig{
 		ConfigService: svc,
 		GetStatus: func() interface{} {
@@ -900,6 +927,7 @@ func TestAddCamera_RejectInvalidCameraType(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	setTestPassword(t, svc)
 	server := NewServer(ServerConfig{
 		ConfigService: svc,
 		GetStatus: func() interface{} {
@@ -923,6 +951,7 @@ func TestUpdateCamera_NormalizesCameraType(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	setTestPassword(t, svc)
 	server := NewServer(ServerConfig{
 		ConfigService: svc,
 		GetStatus: func() interface{} {
@@ -1202,6 +1231,7 @@ func TestAddCamera_DuplicateUploadCredentialsHTTP409(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	setTestPassword(t, svc)
 	server := NewServer(ServerConfig{
 		ConfigService: svc,
 		GetStatus: func() interface{} {
@@ -1245,6 +1275,7 @@ func TestAddCamera_POST_RequiresUploadUsernameAndPassword(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	setTestPassword(t, svc)
 	server := NewServer(ServerConfig{
 		ConfigService: svc,
 		GetStatus: func() interface{} {
@@ -1275,6 +1306,7 @@ func TestAddCamera_NormalizesUploadFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	setTestPassword(t, svc)
 	server := NewServer(ServerConfig{
 		ConfigService: svc,
 		GetStatus: func() interface{} {
@@ -1311,6 +1343,7 @@ func TestAddCamera_ONVIF_RejectInvalidEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	setTestPassword(t, svc)
 	server := NewServer(ServerConfig{
 		ConfigService: svc,
 		GetStatus: func() interface{} {
@@ -1334,6 +1367,7 @@ func TestUpdateCamera_PUT_Upload_RequiresUsername(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	setTestPassword(t, svc)
 	server := NewServer(ServerConfig{
 		ConfigService: svc,
 		GetStatus: func() interface{} {
@@ -1366,6 +1400,7 @@ func TestUpdateCamera_ONVIF_RejectEmptyEndpointWhenNoExistingEndpoint(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
+	setTestPassword(t, svc)
 	server := NewServer(ServerConfig{
 		ConfigService: svc,
 		GetStatus: func() interface{} {
@@ -1400,6 +1435,7 @@ func TestAddCamera_ONVIF_NormalizesDuplicateEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	setTestPassword(t, svc)
 	server := NewServer(ServerConfig{
 		ConfigService: svc,
 		GetStatus: func() interface{} {
@@ -1483,6 +1519,7 @@ func TestAddCamera_ONVIF_NormalizesDuplicateEndpoint(t *testing.T) {
 func TestCameraAddUpdateDelete(t *testing.T) {
 	tmpDir := t.TempDir()
 	svc, _ := config.NewService(tmpDir)
+	setTestPassword(t, svc)
 
 	workerStatus := make(map[string]map[string]interface{})
 
@@ -1747,6 +1784,20 @@ func testServerWithAuth(t *testing.T, cfg ServerConfig) *Server {
 		cfg.GetStatus = func() interface{} { return map[string]interface{}{"status": "ok"} }
 	}
 	return NewServer(cfg)
+}
+
+// setTestPassword moves the console off the shipped default so the
+// default-password gate (#237) leaves the state-changing calls under test
+// ungated. Tests of the gate itself build their server with
+// testServerWithDefaultPassword instead.
+func setTestPassword(t *testing.T, svc *config.Service) {
+	t.Helper()
+	if err := svc.UpdateGlobal(func(g *config.GlobalSettings) error {
+		g.WebConsole = &config.WebConsole{Enabled: true, Password: "test"}
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateGlobal: %v", err)
+	}
 }
 
 // TestAPIAuthOmitsWWWAuthenticate ensures API 401 does not challenge Basic Auth.
@@ -2047,6 +2098,7 @@ func TestUploadSSHHostKeys_endpoint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
+	setTestPassword(t, svc)
 	if err := svc.UpdateGlobal(func(g *config.GlobalSettings) error {
 		g.TimeoutConnectSeconds = 300
 		return nil
@@ -2203,6 +2255,7 @@ func TestHandleTestStationDiscoverSSE(t *testing.T) {
 	if err != nil {
 		t.Fatalf("config service: %v", err)
 	}
+	setTestPassword(t, svc)
 
 	server := NewServer(ServerConfig{
 		ConfigService: svc,

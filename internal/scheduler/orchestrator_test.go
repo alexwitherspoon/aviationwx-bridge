@@ -323,6 +323,32 @@ func TestNewOrchestrator_ExplicitMaxConcurrentCapturesUsesConfiguredValue(t *tes
 	}
 }
 
+// The upload worker's retry delay was hardcoded in AddCamera, so a test
+// driving a failing uploader had to sit through the full 5s wait to see a
+// failure state. The orchestrator now takes the delay as config and passes
+// it through; a short value keeps end-to-end worker-status tests fast.
+func TestOrchestrator_WiresRetryDelayToUploadWorker(t *testing.T) {
+	config := DefaultOrchestratorConfig()
+	config.QueueBasePath = t.TempDir()
+	config.RetryDelay = 150 * time.Millisecond
+	orch, err := NewOrchestrator(config)
+	if err != nil {
+		t.Fatalf("NewOrchestrator() error = %v", err)
+	}
+	defer orch.Stop()
+
+	if err := orch.AddCamera(&mockCamera{id: "test-cam", camType: "http"}, CameraConfig{ID: "test-cam"}, 60, &mockUploader{}, nil); err != nil {
+		t.Fatalf("AddCamera() error = %v", err)
+	}
+
+	if orch.uploadWorker == nil {
+		t.Fatal("AddCamera did not create the upload worker")
+	}
+	if orch.uploadWorker.retryDelay != 150*time.Millisecond {
+		t.Errorf("upload worker retryDelay = %v, want 150ms (config value)", orch.uploadWorker.retryDelay)
+	}
+}
+
 // TestDefaultOrchestratorConfig tests the default configuration
 func TestDefaultOrchestratorConfig(t *testing.T) {
 	config := DefaultOrchestratorConfig()
@@ -344,6 +370,9 @@ func TestDefaultOrchestratorConfig(t *testing.T) {
 	}
 	if config.MaxConcurrentCaptures != 0 {
 		t.Errorf("MaxConcurrentCaptures = %d, want 0 (unset)", config.MaxConcurrentCaptures)
+	}
+	if config.RetryDelay != 5*time.Second {
+		t.Errorf("RetryDelay = %v, want 5s", config.RetryDelay)
 	}
 }
 

@@ -52,6 +52,7 @@ type OrchestratorConfig struct {
 	// Upload settings
 	MinUploadInterval     time.Duration                     // Default: 1 second
 	AuthBackoffSecs       int                               // Default: 60
+	RetryDelay            time.Duration                     // Delay before a single upload retry; Default: 5 seconds
 	MaxConcurrentUploads  int                               // Default: 2 (conservative for slow networks)
 	MaxConcurrentCaptures int                               // Default: 1; global limit on simultaneous capture jobs
 	OnError               func(fingerprint, message string) // Optional: forward upload failure fingerprints to the health reporter
@@ -72,6 +73,7 @@ func DefaultOrchestratorConfig() OrchestratorConfig {
 		QueueMaxHeapMB:        400,
 		MinUploadInterval:     time.Second,
 		AuthBackoffSecs:       60,
+		RetryDelay:            5 * time.Second,
 		MaxConcurrentUploads:  2, // Conservative for slow networks
 		MaxConcurrentCaptures: 0, // 0 = unset; NewOrchestrator uses hardware.DefaultMaxConcurrentCaptures()
 	}
@@ -203,7 +205,7 @@ func (o *Orchestrator) AddCamera(cam camera.Camera, config CameraConfig, interva
 		uploadConfig := UploadWorkerConfig{
 			MinUploadInterval: o.config.MinUploadInterval,
 			AuthBackoff:       time.Duration(o.config.AuthBackoffSecs) * time.Second,
-			RetryDelay:        5 * time.Second,
+			RetryDelay:        o.config.RetryDelay,
 			MaxConcurrent:     maxConcurrent,
 			// Hourly SFTP probe per camera when that camera's queue is empty.
 			ConnectionProbeInterval: time.Hour,

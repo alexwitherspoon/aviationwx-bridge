@@ -438,6 +438,7 @@ func orchConfig(queuePath string, global config.GlobalSettings, onUploadError fu
 		QueueMaxTotalMB:       100,
 		QueueMaxHeapMB:        400,
 		Timezone:              global.Timezone,
+		RetryDelay:            5 * time.Second,
 		MaxConcurrentUploads:  maxConcurrent,
 		MaxConcurrentCaptures: maxCaptures,
 		ResourceLimiter:       limiter,

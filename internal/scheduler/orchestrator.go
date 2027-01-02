@@ -264,6 +264,20 @@ func (o *Orchestrator) RemoveCamera(cameraID string) error {
 	return nil
 }
 
+// GetQueueImageCount returns how many images are waiting in a camera's queue, or
+// 0 for a camera with no queue. The restart paths in main call it before
+// RemoveCamera: teardown deletes the queue directory, so the count has to be
+// read while the queue still exists. No orchestrator lock is taken, matching
+// GetStatus: the manager returns the live queue pointer under its own read
+// lock, and GetImageCount reads it under the queue's own lock.
+func (o *Orchestrator) GetQueueImageCount(cameraID string) int {
+	q, ok := o.queueManager.GetQueue(cameraID)
+	if !ok {
+		return 0
+	}
+	return q.GetImageCount()
+}
+
 // SetTimeHealth sets the NTP time health checker
 func (o *Orchestrator) SetTimeHealth(timeHealth *timepkg.TimeHealth) {
 	// Recreate authority with time health

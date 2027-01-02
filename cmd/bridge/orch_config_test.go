@@ -20,6 +20,17 @@ func TestOrchConfigWiresAttemptFeed(t *testing.T) {
 	}
 }
 
+// The upload worker's retry delay is a production tuning knob (5s default,
+// conservative between two attempts on a failing endpoint) and tests can
+// shorten it through OrchestratorConfig.RetryDelay. Pin that the bridge's
+// wiring keeps the production value.
+func TestOrchConfigPinsRetryDelay(t *testing.T) {
+	cfg := orchConfig("/dev/shm/aviationwx", config.GlobalSettings{}, nil, nil, nil, logger.Default())
+	if cfg.RetryDelay != 5*time.Second {
+		t.Fatalf("RetryDelay = %v, want 5s", cfg.RetryDelay)
+	}
+}
+
 // The silence floor and the readyz floor share one env knob, so the k8s
 // readiness tuning and the upload silence window move together.
 func TestSilenceThresholdFollowsEnv(t *testing.T) {

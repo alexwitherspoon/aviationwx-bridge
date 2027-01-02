@@ -148,18 +148,6 @@ func TestGetCameraUploadStateAuthFailure(t *testing.T) {
 	}
 }
 
-// The console reason is capped at the same 200-rune cap the reporter uses
-// for its messages.
-func TestTruncateReason(t *testing.T) {
-	if got := truncateReason("short"); got != "short" {
-		t.Fatalf("short input modified: %q", got)
-	}
-	long := strings.Repeat("x", 500)
-	if got := truncateReason(long); len([]rune(got)) != 200 {
-		t.Fatalf("truncated to %d runes, want 200", len([]rune(got)))
-	}
-}
-
 // Two cameras failing with different classes must each keep their own
 // state. The per-camera keying is what makes the console useful: the
 // worker-global probe fields only remember the last camera probed.

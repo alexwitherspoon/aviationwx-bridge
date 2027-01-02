@@ -37,6 +37,10 @@ func TestGetWorkerStatusUploadFields(t *testing.T) {
 		QueueBasePath:   t.TempDir(),
 		QueueMaxTotalMB: 10,
 		QueueMaxHeapMB:  50,
+		// A failing uploader needs two attempts before the failure state
+		// is recorded; the production 5s retry delay would make this test
+		// wait that long per run.
+		RetryDelay: 10 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("NewOrchestrator: %v", err)

@@ -8,13 +8,22 @@ import (
 
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/config"
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/logger"
+	"github.com/alexwitherspoon/aviationwx-bridge/internal/upload"
 )
 
 const (
 	defaultHeartbeatInterval = 60 * time.Second
 	minHeartbeatInterval     = 15 * time.Second
 	maxHeartbeatInterval     = 300 * time.Second
-	maxErrorFingerprints     = 32
+	// maxErrorFingerprints caps the error map the health POST drains. The
+	// per-camera upload.no_attempts family scales with camera count, so
+	// the cap keeps headroom for bridges with many cameras. It must stay
+	// at or under the core's BRIDGE_HEALTH_ERRORS_MAX (aviationwx
+	// lib/bridge/health.php): a larger array makes the core reject the
+	// whole POST, and a rejected POST restores its errors, so the map
+	// would deadlock above the limit instead of shrinking. Overflow
+	// evicts the lowest-count entry, not an arbitrary one.
+	maxErrorFingerprints = 50
 )
 
 // HealthBuilder builds a health request from live bridge state.
@@ -252,21 +261,34 @@ func (r *Reporter) NoteError(fingerprint, message string) {
 func (r *Reporter) noteErrorLocked(fingerprint, message string) {
 	if existing, ok := r.errors[fingerprint]; ok {
 		existing.Count++
-		existing.LastMessage = truncateMsg(message)
+		existing.LastMessage = upload.TruncateMessage(message)
 		return
 	}
 	if len(r.errors) >= maxErrorFingerprints {
-		// Evict one arbitrary entry so new codes are not silently dropped forever.
-		for k := range r.errors {
-			delete(r.errors, k)
-			break
-		}
+		r.evictLowestCountLocked()
 	}
 	r.errors[fingerprint] = &ErrorFingerprint{
 		Fingerprint: fingerprint,
 		Count:       1,
-		LastMessage: truncateMsg(message),
+		LastMessage: upload.TruncateMessage(message),
 	}
+}
+
+// evictLowestCountLocked drops one entry so a new fingerprint is not
+// silently lost. The entry with the lowest count goes first: a signal that
+// keeps recurring outlives a one-off. Ties break by fingerprint string, so
+// the same map always evicts the same entry.
+func (r *Reporter) evictLowestCountLocked() {
+	victim := ""
+	victimCount := 0
+	first := true
+	for k, e := range r.errors {
+		if first || e.Count < victimCount || (e.Count == victimCount && k < victim) {
+			victim, victimCount = k, e.Count
+			first = false
+		}
+	}
+	delete(r.errors, victim)
 }
 
 func (r *Reporter) drainErrorsLocked() []ErrorFingerprint {
@@ -396,14 +418,6 @@ func (r *Reporter) tick(ctx context.Context) {
 	r.bridgeAPIStatus = StatusOperational
 	r.mu.Unlock()
 	r.log.Debug("bridge api health posted")
-}
-
-func truncateMsg(s string) string {
-	runes := []rune(s)
-	if len(runes) <= 200 {
-		return s
-	}
-	return string(runes[:200])
 }
 
 var errAPINotConfigured = errors.New("bridge api is not configured")

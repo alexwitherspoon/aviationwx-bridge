@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/alexwitherspoon/aviationwx-bridge/internal/logger"
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/update"
 	"golang.org/x/crypto/ssh"
 )
@@ -259,6 +260,7 @@ func (s *hostKeyStore) replace(label string, key ssh.PublicKey) error {
 		return err
 	}
 	out := make([]string, 0, len(lines)+1)
+	var oldFingerprint string
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
@@ -267,12 +269,30 @@ func (s *hostKeyStore) replace(label string, key ssh.PublicKey) error {
 		}
 		fields := strings.Fields(trimmed)
 		if len(fields) >= 1 && hostFieldMatches(fields[0], label) {
+			if len(fields) >= 3 {
+				if oldPub, _, _, _, perr := ssh.ParseAuthorizedKey([]byte(fields[1] + " " + fields[2])); perr == nil {
+					oldFingerprint = ssh.FingerprintSHA256(oldPub)
+				}
+			}
 			continue
 		}
 		out = append(out, line)
 	}
 	out = append(out, strings.TrimRight(formatKnownHostsLine(label, key), "\n"))
-	return s.writeLines(out)
+	if err := s.writeLines(out); err != nil {
+		return err
+	}
+	if newFingerprint := ssh.FingerprintSHA256(key); oldFingerprint != "" && oldFingerprint != newFingerprint {
+		// The trusted roster authorized the new key, but a server key
+		// changing on the wire is the event you want a record of if the
+		// rotation turns out to be an attack.
+		logger.Default().Warn("ssh host key pin rotated",
+			"host", label,
+			"old_fingerprint", oldFingerprint,
+			"new_fingerprint", newFingerprint,
+		)
+	}
+	return nil
 }
 
 func (s *hostKeyStore) readLines() ([]string, error) {

@@ -348,16 +348,6 @@ func (w *UploadWorker) copyFailureStats() map[string]int64 {
 	return copy
 }
 
-// truncateReason caps the per-camera failure reason shown in the console,
-// same cap as the reporter's message truncation.
-func truncateReason(s string) string {
-	runes := []rune(s)
-	if len(runes) <= 200 {
-		return s
-	}
-	return string(runes[:200])
-}
-
 // CameraUploadState is the per-camera view of upload health. Times are zero
 // when the event has not happened yet.
 type CameraUploadState struct {
@@ -589,7 +579,7 @@ func (w *UploadWorker) probeConnections() {
 		if probeFailState != nil {
 			probeFailState.lastFailure = time.Now()
 			probeFailState.lastFailureClass = class
-			probeFailState.lastFailureReason = truncateReason(probeErr)
+			probeFailState.lastFailureReason = upload.TruncateMessage(probeErr)
 		}
 	} else {
 		w.lastProbeError = ""
@@ -1062,7 +1052,7 @@ func (w *UploadWorker) recordFailure(cameraID string, failState *uploadFailureSt
 	if failState != nil {
 		failState.lastFailure = time.Now()
 		failState.lastFailureClass = class
-		failState.lastFailureReason = truncateReason(err.Error())
+		failState.lastFailureReason = upload.TruncateMessage(err.Error())
 		failState.consecutiveFailures++
 
 		// Exponential backoff for repeated failures (but less aggressive than auth)

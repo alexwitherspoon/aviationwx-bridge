@@ -8,6 +8,7 @@ import (
 
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/config"
 	"github.com/alexwitherspoon/aviationwx-bridge/internal/logger"
+	"github.com/alexwitherspoon/aviationwx-bridge/internal/upload"
 )
 
 const (
@@ -252,7 +253,7 @@ func (r *Reporter) NoteError(fingerprint, message string) {
 func (r *Reporter) noteErrorLocked(fingerprint, message string) {
 	if existing, ok := r.errors[fingerprint]; ok {
 		existing.Count++
-		existing.LastMessage = truncateMsg(message)
+		existing.LastMessage = upload.TruncateMessage(message)
 		return
 	}
 	if len(r.errors) >= maxErrorFingerprints {
@@ -265,7 +266,7 @@ func (r *Reporter) noteErrorLocked(fingerprint, message string) {
 	r.errors[fingerprint] = &ErrorFingerprint{
 		Fingerprint: fingerprint,
 		Count:       1,
-		LastMessage: truncateMsg(message),
+		LastMessage: upload.TruncateMessage(message),
 	}
 }
 
@@ -396,14 +397,6 @@ func (r *Reporter) tick(ctx context.Context) {
 	r.bridgeAPIStatus = StatusOperational
 	r.mu.Unlock()
 	r.log.Debug("bridge api health posted")
-}
-
-func truncateMsg(s string) string {
-	runes := []rune(s)
-	if len(runes) <= 200 {
-		return s
-	}
-	return string(runes[:200])
 }
 
 var errAPINotConfigured = errors.New("bridge api is not configured")

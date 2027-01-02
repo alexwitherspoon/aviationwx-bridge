@@ -106,7 +106,12 @@ type Bridge struct {
 	statusCache *statusCache
 }
 
-// CameraWorkerStatus tracks the runtime status of a camera worker
+// CameraWorkerStatus tracks the runtime status of a camera worker.
+//
+// workerStatusMu guards both the map of these pointers and the pointed-to
+// fields: readers hold RLock across field reads, and writers go through
+// setCameraError or setCameraRunning so every mutation takes the write
+// lock (issue #256).
 type CameraWorkerStatus struct {
 	CameraID           string
 	Running            bool
@@ -891,8 +896,7 @@ func (b *Bridge) addCamera(camConfig config.Camera) error {
 	// Create camera instance
 	cam, err := b.createCamera(camConfig)
 	if err != nil {
-		status.LastError = fmt.Sprintf("Create camera failed: %v", err)
-		status.ErrorCount++
+		b.setCameraError(status, fmt.Sprintf("Create camera failed: %v", err))
 		return fmt.Errorf("create camera: %w", err)
 	}
 
@@ -928,32 +932,48 @@ func (b *Bridge) addCamera(camConfig config.Camera) error {
 		var err error
 		uploader, err = b.createUploader(camConfig.Upload)
 		if err != nil {
-			status.LastError = fmt.Sprintf("Create uploader failed: %v", err)
-			status.ErrorCount++
+			b.setCameraError(status, fmt.Sprintf("Create uploader failed: %v", err))
 			return fmt.Errorf("create uploader: %w", err)
 		}
 	} else {
-		status.LastError = "Upload configuration missing"
-		status.ErrorCount++
+		b.setCameraError(status, "Upload configuration missing")
 		return fmt.Errorf("upload configuration required for camera %s", camConfig.ID)
 	}
 
 	// Add to orchestrator
 	if err := b.orchestrator.AddCamera(cam, schedConfig, interval, uploader, b.updatePreviewCache); err != nil {
-		status.LastError = fmt.Sprintf("Add to orchestrator failed: %v", err)
-		status.ErrorCount++
+		b.setCameraError(status, fmt.Sprintf("Add to orchestrator failed: %v", err))
 		return fmt.Errorf("add to orchestrator: %w", err)
 	}
 
 	// Success
-	status.Running = true
-	status.LastError = ""
+	b.setCameraRunning(status)
 	b.log.Info("Camera worker started successfully",
 		"camera", camConfig.ID,
 		"type", camConfig.Type,
 		"interval", interval)
 
 	return nil
+}
+
+// setCameraError records a start-up failure on the camera's worker status.
+// It exists so every field write on a published status goes through
+// workerStatusMu: readers dereference the pointer under RLock, so an
+// unlocked write is a data race (issue #256).
+func (b *Bridge) setCameraError(status *CameraWorkerStatus, msg string) {
+	b.workerStatusMu.Lock()
+	defer b.workerStatusMu.Unlock()
+	status.LastError = msg
+	status.ErrorCount++
+}
+
+// setCameraRunning marks a camera's worker status running after a successful
+// add. Same locking rule as setCameraError.
+func (b *Bridge) setCameraRunning(status *CameraWorkerStatus) {
+	b.workerStatusMu.Lock()
+	defer b.workerStatusMu.Unlock()
+	status.Running = true
+	status.LastError = ""
 }
 
 // getWorkerStatus returns the runtime status of a camera worker

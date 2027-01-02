@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"testing"
@@ -455,4 +456,48 @@ func TestOrchestrator_HotAddStartsUploadWorker(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("hot-added upload worker was never started (workChan nil)")
+}
+
+// TestOrchestrator_GetQueueImageCount covers the accessor the restart paths in
+// main use to report a discarded backlog before teardown wipes it: a known
+// camera reports its queued image count, an unknown one reports zero instead
+// of failing the caller.
+func TestOrchestrator_GetQueueImageCount(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "test-queue-count-*")
+	if err != nil {
+		t.Fatalf("Failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	config := DefaultOrchestratorConfig()
+	config.QueueBasePath = tmpDir
+	orch, err := NewOrchestrator(config)
+	if err != nil {
+		t.Fatalf("NewOrchestrator() error = %v", err)
+	}
+	defer orch.Stop()
+
+	if got := orch.GetQueueImageCount("missing-cam"); got != 0 {
+		t.Errorf("GetQueueImageCount(unknown camera) = %d, want 0", got)
+	}
+
+	cam := &mockCamera{id: "count-cam", camType: "http"}
+	if err := orch.AddCamera(cam, CameraConfig{ID: "count-cam", RemotePath: "test/path"}, 60, &mockUploader{}, nil); err != nil {
+		t.Fatalf("AddCamera() error = %v", err)
+	}
+
+	q, ok := orch.queueManager.GetQueue("count-cam")
+	if !ok {
+		t.Fatal("queue not found for count-cam")
+	}
+	for i := 0; i < 3; i++ {
+		err := q.Enqueue(bytes.Repeat([]byte("0"), 100), time.Now(), "sntp", "high")
+		if err != nil {
+			t.Fatalf("Enqueue() error = %v", err)
+		}
+	}
+
+	if got := orch.GetQueueImageCount("count-cam"); got != 3 {
+		t.Errorf("GetQueueImageCount() = %d, want 3", got)
+	}
 }

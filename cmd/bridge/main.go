@@ -702,16 +702,27 @@ func (b *Bridge) checkAndReviveSilence(now time.Time) {
 // reviveSilentCamera restarts the worker of a camera whose upload pipeline has
 // gone silent. It uses the same teardown and rebuild a console save or the
 // 15-minute retry loop uses: remove the worker, rebuild it (a fresh uploader
-// client and a re-attached queue), then reset the silence clock. The reset
+// client and an empty queue), then reset the silence clock. The reset
 // bounds revival to at most once per stale threshold per camera, so a pipeline
 // that stays dead is retried on the same cadence as the capture-restart loop
 // instead of every minute. With no orchestrator there is nothing to revive, so
 // it is a no-op and the camera keeps reporting.
+//
+// The teardown deletes the camera's queue along with the worker, on purpose
+// (issue #257): after a long silence the queued frames may be too old to be
+// worth uploading, and the queue itself was never the problem. The wipe is
+// logged with a count so the backlog loss is never silent.
 func (b *Bridge) reviveSilentCamera(camConfig config.Camera) {
 	if b.orchestrator == nil || camConfig.ID == "" {
 		return
 	}
 	b.log.Warn("Restarting silent upload pipeline", "camera", camConfig.ID)
+
+	// Count the backlog before RemoveCamera: teardown deletes the queue
+	// directory the count comes from. Only a non-empty queue is reported.
+	if discarded := b.orchestrator.GetQueueImageCount(camConfig.ID); discarded > 0 {
+		b.log.Warn("queue discarded", "camera", camConfig.ID, "images", discarded)
+	}
 
 	if err := b.orchestrator.RemoveCamera(camConfig.ID); err != nil {
 		b.log.Warn("Silent-pipeline revive: remove worker failed",
@@ -797,6 +808,12 @@ func (b *Bridge) retryFailedCameras() {
 			"camera", camConfig.ID,
 			"last_success", cs.LastSuccess,
 			"uptime", status.Uptime)
+		// Same freshness rule as reviveSilentCamera (issue #257): the queue
+		// goes with the worker. Count it before RemoveCamera deletes it,
+		// then say what was lost.
+		if discarded := b.orchestrator.GetQueueImageCount(camConfig.ID); discarded > 0 {
+			b.log.Warn("queue discarded", "camera", camConfig.ID, "images", discarded)
+		}
 		if err := b.orchestrator.RemoveCamera(camConfig.ID); err != nil {
 			b.log.Warn("Failed to remove stale camera worker",
 				"camera", camConfig.ID,

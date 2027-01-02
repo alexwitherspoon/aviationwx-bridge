@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/alexwitherspoon/aviationwx-bridge/internal/logger"
 )
 
 const (
@@ -59,15 +61,64 @@ func writeTrustedHostKeysForEndpointLocked(configDir, host string, port int, fps
 	if store.Endpoints == nil {
 		store.Endpoints = make(map[string]TrustedUploadHostKeysFileData)
 	}
-	store.Endpoints[key] = TrustedUploadHostKeysFileData{
+	old, _ := store.Endpoints[key]
+	added, removed := fingerprintDiff(old.SHA256, fps)
+	entry := TrustedUploadHostKeysFileData{
 		Host:      host,
 		Port:      port,
 		SHA256:    fps,
 		UpdatedAt: time.Now().UTC(),
 		Source:    source,
 	}
+	store.Endpoints[key] = entry
 	store.Version = trustedHostKeysFileVersion
-	return writeTrustedHostKeysStoreUnlocked(configDir, store)
+	if err := writeTrustedHostKeysStoreUnlocked(configDir, store); err != nil {
+		return err
+	}
+	logRosterChange(host, port, added, removed, entry)
+	return nil
+}
+
+// fingerprintDiff returns the fingerprints added and removed when moving
+// from oldFps to newFps. Both lists arrive normalized, so a set comparison
+// is enough; order within each list follows the input.
+func fingerprintDiff(oldFps, newFps []string) (added, removed []string) {
+	oldSet := make(map[string]struct{}, len(oldFps))
+	for _, fp := range oldFps {
+		oldSet[fp] = struct{}{}
+	}
+	newSet := make(map[string]struct{}, len(newFps))
+	for _, fp := range newFps {
+		newSet[fp] = struct{}{}
+	}
+	for _, fp := range newFps {
+		if _, ok := oldSet[fp]; !ok {
+			added = append(added, fp)
+		}
+	}
+	for _, fp := range oldFps {
+		if _, ok := newSet[fp]; !ok {
+			removed = append(removed, fp)
+		}
+	}
+	return added, removed
+}
+
+// logRosterChange emits one timestamped event when an endpoint's trusted
+// fingerprint set changes. Nothing is logged when the roster did not move.
+// Callers invoke it only after the write has landed on disk.
+func logRosterChange(host string, port int, added, removed []string, entry TrustedUploadHostKeysFileData) {
+	if len(added) == 0 && len(removed) == 0 {
+		return
+	}
+	logger.Default().Info("trusted ssh roster updated",
+		"host", host,
+		"port", port,
+		"added", added,
+		"removed", removed,
+		"source", entry.Source,
+		"updated_at", entry.UpdatedAt,
+	)
 }
 
 // writeTrustedHostKeysFile seeds the default upload endpoint in the v2 store (tests).
